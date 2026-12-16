@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="firebase_project_id" translatable="false">hale-badge-g6t0w</string>
+    <string name="firebase_app_id" translatable="false">1:676833676246:web:c80fb9f1865d88d4a5f277</string>
+    <string name="firebase_api_key" translatable="false">AIzaSyC-9VyrKLS0m4uuR9MZ0i0d7nAb6WUd4Yc</string>
+    <string name="firebase_auth_domain" translatable="false">hale-badge-g6t0w.firebaseapp.com</string>
+    <string name="firebase_firestore_database_id" translatable="false">ai-studio-1a38a692-a234-41c9-9aeb-4c0bfadc5cf6</string>
+    <string name="firebase_storage_bucket" translatable="false">hale-badge-g6t0w.firebasestorage.app</string>
+    <string name="firebase_messaging_sender_id" translatable="false">676833676246</string>
+    <string name="default_web_client_id" translatable="false">676833676246-96jcd8a1fnvjgmlkhovrp4a23ij5r184.apps.googleusercontent.com</string>
+</resources>

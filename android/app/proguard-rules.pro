@@ -1,0 +1,3 @@
+-keep class np.com.shivapaswan.blog.data.model.** { *; }
+-keep class np.com.shivapaswan.blog.cms.model.** { *; }
+-dontwarn com.google.errorprone.annotations.**

@@ -1,0 +1,1900 @@
+<?php
+/**
+ * Plugin Name: Shiva Blog CMS Connector
+ * Plugin URI: https://www.shivapaswan.com.np
+ * Description: Secure WordPress REST API connector for the Shiva Blog CMS & Mobile App. Keeps XML-RPC & pingbacks disabled, enforces WordPress & Content Writer Manager (CWM) roles, registers new users as Subscribers, integrates Rank Math SEO metadata, supports revision conflict detection, validates image uploads, and dispatches authenticated FCM webhooks.
+ * Version: 2.5.0
+ * Author: Shiva Paswan Engineering
+ * Requires at least: 6.2
+ * Requires PHP: 8.0
+ * License: GPLv2 or later
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+class Shiva_Blog_CMS_Connector {
+    const NAMESPACE_V1 = 'shiva-cms/v1';
+    const VERSION = '2.5.0';
+    const DEFAULT_FIREBASE_PROJECT_ID = 'studied-module-qlhpf';
+    const DEFAULT_GOOGLE_CLIENT_ID = '1039363944296-6lhrldj2al0vpn3kpep2ki9ug72ujepv.apps.googleusercontent.com';
+
+    public static function init(): void {
+        // 1. Security: Permanently keep XML-RPC disabled & strip X-Pingback header
+        add_filter('xmlrpc_enabled', '__return_false');
+        add_filter('xmlrpc_methods', static function (): array {
+            return [];
+        });
+        add_filter('wp_headers', static function (array $headers): array {
+            unset($headers['X-Pingback']);
+            return $headers;
+        });
+
+        // 2. Ensure CWM roles (if missing), custom post status & Rank Math / editorial meta
+        add_action('init', [__CLASS__, 'register_cwm_roles_if_missing']);
+        add_action('init', [__CLASS__, 'register_status_and_meta']);
+
+        // 3. Stateless HMAC REST bearer auth for normal WordPress username/password logins
+        add_filter('determine_current_user', [__CLASS__, 'authenticate_scms_bearer'], 20);
+
+        // 4. Brute-force & REST authentication rate-limiting guard
+        add_filter('rest_authentication_errors', [__CLASS__, 'guard_rest_auth_rate_limit']);
+
+        // 5. Custom REST API routes (/wp-json/shiva-cms/v1/*)
+        add_action('rest_api_init', [__CLASS__, 'register_routes']);
+
+        // 6. Upload security validation across standard WP & custom endpoints
+        add_filter('wp_handle_upload_prefilter', [__CLASS__, 'validate_upload_security']);
+
+        // 7. Lightweight WP Admin status page (Settings -> Shiva Blog CMS)
+        add_action('admin_menu', [__CLASS__, 'register_admin_status_page']);
+
+        // 8. Shortcode [shiva_writer_apply] for WordPress pages & WP Admin user profile CWM view
+        add_shortcode('shiva_writer_apply', [__CLASS__, 'render_writer_apply_shortcode']);
+        add_action('show_user_profile', [__CLASS__, 'render_user_profile_cwm_fields']);
+        add_action('edit_user_profile', [__CLASS__, 'render_user_profile_cwm_fields']);
+    }
+
+    public static function register_cwm_roles_if_missing(): void {
+        // Never overwrite roles already configured by the Content Writer Manager plugin
+        if (!get_role('content_writer')) {
+            add_role('content_writer', 'Content Writer', [
+                'read'         => true,
+                'edit_posts'   => true,
+                'delete_posts' => true,
+                'upload_files' => true,
+            ]);
+        }
+        if (!get_role('content_writer_manager')) {
+            add_role('content_writer_manager', 'Content Writer Manager', [
+                'read'                    => true,
+                'edit_posts'              => true,
+                'edit_others_posts'       => true,
+                'edit_published_posts'    => true,
+                'publish_posts'           => true,
+                'delete_posts'            => true,
+                'delete_others_posts'     => true,
+                'delete_published_posts'  => true,
+                'upload_files'            => true,
+                'manage_categories'       => true,
+                'list_users'              => true,
+                'edit_users'              => true,
+                'promote_users'           => true,
+                'cwm_manage_writers'      => true,
+                'manage_content_writers'  => true,
+            ]);
+        }
+    }
+
+    public static function register_status_and_meta(): void {
+        register_post_status('rejected', [
+            'label'                     => _x('Rejected', 'post status'),
+            'public'                    => false,
+            'internal'                  => true,
+            'private'                   => false,
+            'protected'                 => true,
+            'exclude_from_search'       => true,
+            'show_in_admin_all_list'    => true,
+            'show_in_admin_status_list' => true,
+            /* translators: %s: count */
+            'label_count'               => _n_noop('Rejected <span class="count">(%s)</span>', 'Rejected <span class="count">(%s)</span>'),
+        ]);
+
+        $seo_and_editorial_keys = [
+            'rank_math_title',
+            'rank_math_description',
+            'rank_math_focus_keyword',
+            'rank_math_canonical_url',
+            'rank_math_facebook_title',
+            'rank_math_facebook_description',
+            'rank_math_facebook_image',
+            '_shiva_rejection_reason',
+            '_shiva_cms_rejection_reason',
+            '_shiva_editorial_comments',
+            '_shiva_reviewed_by',
+            '_shiva_reviewed_at',
+            '_shiva_article_revision',
+        ];
+
+        foreach ($seo_and_editorial_keys as $meta_key) {
+            register_post_meta('post', $meta_key, [
+                'type'              => 'string',
+                'single'            => true,
+                'show_in_rest'      => true,
+                'sanitize_callback' => static function ($val): string {
+                    return sanitize_textarea_field((string) $val);
+                },
+                'auth_callback'     => static function ($allowed, $key, $post_id): bool {
+                    return current_user_can('edit_post', (int) $post_id);
+                },
+            ]);
+        }
+    }
+
+    public static function guard_rest_auth_rate_limit($result) {
+        if (is_wp_error($result)) {
+            $ip_hash = substr(hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown')), 0, 16);
+            $fail_key = 'shiva_cms_auth_fail_' . $ip_hash;
+            $fails = (int) get_transient($fail_key);
+            if ($fails >= 10) {
+                return new WP_Error(
+                    'shiva_rate_limited',
+                    'Too many failed authentication attempts. Try again in 15 minutes.',
+                    ['status' => 429]
+                );
+            }
+            set_transient($fail_key, $fails + 1, 15 * MINUTE_IN_SECONDS);
+        }
+        return $result;
+    }
+
+    private static function get_hmac_secret(): string {
+        $secret = (string) get_option('shiva_cms_hmac_secret', '');
+        if (strlen($secret) < 32) {
+            $secret = wp_generate_password(64, true, true);
+            update_option('shiva_cms_hmac_secret', $secret, false);
+        }
+        return $secret;
+    }
+
+    private static function b64url_encode(string $data): string {
+        return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+    }
+
+    private static function b64url_decode(string $data): string|false {
+        $pad = strlen($data) % 4;
+        if ($pad > 0) {
+            $data .= str_repeat('=', 4 - $pad);
+        }
+        return base64_decode(strtr($data, '-_', '+/'), true);
+    }
+
+    private static function issue_user_token(int $user_id): string {
+        $ver = max(1, (int) get_user_meta($user_id, 'shiva_cms_token_version', true));
+        if ((int) get_user_meta($user_id, 'shiva_cms_token_version', true) < 1) {
+            update_user_meta($user_id, 'shiva_cms_token_version', 1);
+        }
+        $payload = wp_json_encode([
+            'sub' => $user_id,
+            'ver' => $ver,
+            'iat' => time(),
+            'exp' => time() + (7 * DAY_IN_SECONDS),
+        ]);
+        $p_b64 = self::b64url_encode((string) $payload);
+        $sig = self::b64url_encode(hash_hmac('sha256', $p_b64, self::get_hmac_secret(), true));
+        return "scms1.{$p_b64}.{$sig}";
+    }
+
+    public static function authenticate_scms_bearer($user_id) {
+        if (!empty($user_id)) {
+            return $user_id;
+        }
+        $auth_header = (string) ($_SERVER['HTTP_AUTHORIZATION'] ?? ($_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? ''));
+        if (!preg_match('/^\s*Bearer\s+(scms1\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)\s*$/', $auth_header, $m)) {
+            return $user_id;
+        }
+        $parts = explode('.', $m[1]);
+        if (count($parts) !== 3 || $parts[0] !== 'scms1') {
+            return $user_id;
+        }
+        $expected_sig = self::b64url_encode(hash_hmac('sha256', $parts[1], self::get_hmac_secret(), true));
+        if (!hash_equals($expected_sig, $parts[2])) {
+            return $user_id;
+        }
+        $decoded = self::b64url_decode($parts[1]);
+        if ($decoded === false) {
+            return $user_id;
+        }
+        $claims = json_decode($decoded, true);
+        if (!is_array($claims) || empty($claims['sub']) || empty($claims['exp']) || (int) $claims['exp'] < time()) {
+            return $user_id;
+        }
+        $uid = (int) $claims['sub'];
+        $token_ver = max(1, (int) ($claims['ver'] ?? 1));
+        $current_ver = max(1, (int) get_user_meta($uid, 'shiva_cms_token_version', true));
+        if ($token_ver !== $current_ver) {
+            return $user_id;
+        }
+        $u = get_userdata($uid);
+        if (!$u) {
+            return $user_id;
+        }
+        return $uid;
+    }
+
+    public static function register_routes(): void {
+        // WordPress Username/Email + Password login, forgot-password & register bridge
+        register_rest_route(self::NAMESPACE_V1, '/auth/login', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'login_with_password'],
+            'permission_callback' => '__return_true',
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/auth/google', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'login_with_google'],
+            'permission_callback' => '__return_true',
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/auth/forgot-password', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'forgot_password_request'],
+            'permission_callback' => '__return_true',
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/auth/logout', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'logout_token'],
+            'permission_callback' => [__CLASS__, 'require_authenticated_user'],
+        ]);
+
+        // Public registration endpoint: strictly assigns 'subscriber' role per WordPress & CWM rules
+        register_rest_route(self::NAMESPACE_V1, '/register', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'register_subscriber'],
+            'permission_callback' => '__return_true',
+        ]);
+
+        // Any authenticated non-suspended user (including Subscriber) can inspect their role & CWM state
+        register_rest_route(self::NAMESPACE_V1, '/me', [
+            'methods'             => WP_REST_Server::READABLE,
+            'callback'            => [__CLASS__, 'get_me'],
+            'permission_callback' => [__CLASS__, 'require_authenticated_user'],
+        ]);
+
+        // Subscribers (and non-suspended lower roles) inspect & apply to become Content Writers via CWM rules
+        register_rest_route(self::NAMESPACE_V1, '/writer-apply', [
+            [
+                'methods'             => WP_REST_Server::READABLE,
+                'callback'            => [__CLASS__, 'get_writer_application'],
+                'permission_callback' => [__CLASS__, 'require_authenticated_user'],
+            ],
+            [
+                'methods'             => WP_REST_Server::CREATABLE,
+                'callback'            => [__CLASS__, 'submit_writer_application'],
+                'permission_callback' => [__CLASS__, 'require_authenticated_user'],
+            ],
+        ]);
+
+        // CMS dashboard & articles require edit_posts (blocks Subscribers & suspended users)
+        register_rest_route(self::NAMESPACE_V1, '/dashboard', [
+            'methods'             => WP_REST_Server::READABLE,
+            'callback'            => [__CLASS__, 'get_dashboard'],
+            'permission_callback' => [__CLASS__, 'require_writer'],
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/articles', [
+            [
+                'methods'             => WP_REST_Server::READABLE,
+                'callback'            => [__CLASS__, 'list_articles'],
+                'permission_callback' => [__CLASS__, 'require_writer'],
+            ],
+            [
+                'methods'             => WP_REST_Server::CREATABLE,
+                'callback'            => [__CLASS__, 'upsert_article'],
+                'permission_callback' => [__CLASS__, 'require_writer'],
+            ],
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/articles/(?P<id>\d+)', [
+            [
+                'methods'             => WP_REST_Server::READABLE,
+                'callback'            => [__CLASS__, 'get_article'],
+                'permission_callback' => [__CLASS__, 'require_writer'],
+            ],
+            [
+                'methods'             => WP_REST_Server::CREATABLE,
+                'callback'            => [__CLASS__, 'upsert_article'],
+                'permission_callback' => [__CLASS__, 'require_writer'],
+            ],
+            [
+                'methods'             => WP_REST_Server::DELETABLE,
+                'callback'            => [__CLASS__, 'trash_article'],
+                'permission_callback' => [__CLASS__, 'require_writer'],
+            ],
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/articles/(?P<id>\d+)/review', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'review_article'],
+            'permission_callback' => [__CLASS__, 'require_editor_or_admin'],
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/media', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'upload_media'],
+            'permission_callback' => [__CLASS__, 'require_uploader'],
+        ]);
+
+        // Content Writer Manager (CWM) admin & manager control bridge
+        register_rest_route(self::NAMESPACE_V1, '/cwm/users', [
+            'methods'             => WP_REST_Server::READABLE,
+            'callback'            => [__CLASS__, 'list_cwm_users'],
+            'permission_callback' => [__CLASS__, 'require_cwm_manager'],
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/cwm/users/(?P<id>\d+)/action', [
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => [__CLASS__, 'perform_cwm_action'],
+            'permission_callback' => [__CLASS__, 'require_cwm_manager'],
+        ]);
+
+        register_rest_route(self::NAMESPACE_V1, '/audit-logs', [
+            'methods'             => WP_REST_Server::READABLE,
+            'callback'            => [__CLASS__, 'get_audit_logs'],
+            'permission_callback' => [__CLASS__, 'require_cwm_manager'],
+        ]);
+    }
+
+    public static function register_admin_status_page(): void {
+        add_options_page(
+            'Shiva Blog CMS Connector',
+            'Shiva Blog CMS',
+            'manage_options',
+            'shiva-blog-cms-connector',
+            static function (): void {
+                if (!current_user_can('manage_options')) {
+                    return;
+                }
+                $rank_math = defined('RANK_MATH_VERSION')
+                    ? 'Active (' . esc_html((string) RANK_MATH_VERSION) . ')'
+                    : 'Not detected (standard SEO meta registered)';
+                echo '<div class="wrap">';
+                echo '<h1>Shiva Blog CMS Connector (v' . esc_html(self::VERSION) . ')</h1>';
+                echo '<p>Secure WordPress REST bridge for the Shiva Blog Mobile &amp; Web CMS with Content Writer Manager (CWM) enforcement.</p>';
+                echo '<table class="widefat striped" style="max-width:780px;margin-top:16px;">';
+                echo '<tbody>';
+                echo '<tr><th>REST Namespace</th><td><code>' . esc_html(rest_url(self::NAMESPACE_V1 . '/')) . '</code></td></tr>';
+                echo '<tr><th>App WordPress Auth</th><td><code>POST ' . esc_html(rest_url(self::NAMESPACE_V1 . '/auth/login')) . '</code> · <code>/auth/google</code> · <code>/auth/forgot-password</code> · <code>/register</code></td></tr>';
+                echo '<tr><th>Writer Apply Endpoint</th><td><code>GET / POST ' . esc_html(rest_url(self::NAMESPACE_V1 . '/writer-apply')) . '</code> · Shortcode: <code>[shiva_writer_apply]</code></td></tr>';
+                echo '<tr><th>CWM Roles Supported</th><td><code>content_writer_manager</code> (Content Writer Manager), <code>content_writer</code> (Content Writer), plus standard WP roles</td></tr>';
+                echo '<tr><th>XML-RPC Status</th><td><strong>Disabled</strong> (<code>xmlrpc_enabled = false</code>, methods cleared, pingbacks stripped)</td></tr>';
+                echo '<tr><th>New User Registration</th><td>Strictly assigned <code>subscriber</code> role; CMS authoring blocked until promoted or CWM-approved</td></tr>';
+                echo '<tr><th>Rank Math SEO Integration</th><td>' . $rank_math . '</td></tr>';
+                echo '<tr><th>Contributor Enforcement</th><td>Server forces <code>pending</code> or <code>draft</code> status; published edit/delete blocked</td></tr>';
+                echo '<tr><th>Media Upload Validation</th><td><code>JPEG</code>, <code>PNG</code>, <code>WebP</code>, <code>GIF</code> only (max 5 MB, MIME + signature verified)</td></tr>';
+                echo '</tbody></table>';
+                echo '</div>';
+            }
+        );
+    }
+
+    private static function is_suspended(int $user_id): bool {
+        if (get_user_meta($user_id, 'cwm_user_status', true) === 'suspended') {
+            return true;
+        }
+        if (get_user_meta($user_id, 'cwm_account_status', true) === 'suspended') {
+            return true;
+        }
+        if (get_user_meta($user_id, 'cwm_suspended', true) === '1') {
+            return true;
+        }
+        return get_user_meta($user_id, 'account_status', true) === 'suspended';
+    }
+
+    public static function require_authenticated_user(): bool {
+        return is_user_logged_in() && !self::is_suspended(get_current_user_id());
+    }
+
+    public static function require_writer(): bool {
+        return self::require_authenticated_user() && current_user_can('edit_posts');
+    }
+
+    public static function require_uploader(): bool {
+        return self::require_authenticated_user() && current_user_can('upload_files');
+    }
+
+    public static function require_editor_or_admin(): bool {
+        if (!self::require_authenticated_user()) {
+            return false;
+        }
+        $user = wp_get_current_user();
+        return current_user_can('publish_others_posts')
+            || current_user_can('edit_others_posts')
+            || current_user_can('manage_options')
+            || self::resolved_role($user) === 'content_writer_manager';
+    }
+
+    public static function require_cwm_manager(): bool {
+        if (!self::require_authenticated_user()) {
+            return false;
+        }
+        $user = wp_get_current_user();
+        return current_user_can('manage_options')
+            || current_user_can('cwm_manage_writers')
+            || current_user_can('manage_content_writers')
+            || current_user_can('manage_writers')
+            || self::resolved_role($user) === 'content_writer_manager';
+    }
+
+    public static function require_admin(): bool {
+        return self::require_authenticated_user() && current_user_can('manage_options');
+    }
+
+    private static function normalize_role_slug(string $slug): string {
+        return strtolower(str_replace(['-', ' '], '_', trim($slug)));
+    }
+
+    private static function resolved_role(WP_User $user): string {
+        $raw_roles = is_array($user->roles) ? $user->roles : [];
+        $roles = array_map([__CLASS__, 'normalize_role_slug'], $raw_roles);
+
+        if (in_array('administrator', $roles, true)) {
+            return 'administrator';
+        }
+        if (array_intersect(['content_writer_manager', 'cwm_manager', 'writer_manager', 'content_manager', 'cwm_admin'], $roles)) {
+            return 'content_writer_manager';
+        }
+        if (in_array('editor', $roles, true)) {
+            return 'editor';
+        }
+        if (in_array('author', $roles, true)) {
+            return 'author';
+        }
+        if (array_intersect(['content_writer', 'cwm_writer', 'cwm_content_writer', 'writer'], $roles)) {
+            return 'content_writer';
+        }
+        if (in_array('contributor', $roles, true)) {
+            return 'contributor';
+        }
+        if (in_array('subscriber', $roles, true)) {
+            return 'subscriber';
+        }
+
+        // Capability fallback for custom CWM role slugs configured in WordPress
+        if (user_can($user, 'manage_options')) {
+            return 'administrator';
+        }
+        if (user_can($user, 'cwm_manage_writers') || user_can($user, 'manage_content_writers') || user_can($user, 'manage_writers')) {
+            return 'content_writer_manager';
+        }
+        if (user_can($user, 'publish_others_posts') || user_can($user, 'edit_others_posts')) {
+            return 'editor';
+        }
+        if (user_can($user, 'publish_posts')) {
+            return 'author';
+        }
+        if (user_can($user, 'edit_posts') && user_can($user, 'upload_files')) {
+            return 'content_writer';
+        }
+        if (user_can($user, 'edit_posts')) {
+            return 'contributor';
+        }
+        return 'subscriber';
+    }
+
+    private static function raw_role_meta(WP_User $user): array {
+        $raw_roles = array_values((array) $user->roles);
+        $primary_slug = !empty($raw_roles[0]) ? (string) $raw_roles[0] : 'subscriber';
+        $wp_roles_obj = wp_roles();
+        $label = $wp_roles_obj && isset($wp_roles_obj->roles[$primary_slug]['name'])
+            ? (string) translate_user_role($wp_roles_obj->roles[$primary_slug]['name'])
+            : ucwords(str_replace(['_', '-'], ' ', $primary_slug));
+        return [
+            'wpRoleRaw'   => $primary_slug,
+            'wpRoleLabel' => $label,
+        ];
+    }
+
+    private static function user_capabilities(WP_User $user): array {
+        $suspended = self::is_suspended($user->ID);
+        $role = self::resolved_role($user);
+        if ($suspended) {
+            return [
+                'canApplyWriter'          => false,
+                'canEditPosts'            => false,
+                'canUploadFiles'          => false,
+                'canPublishPosts'         => false,
+                'canEditOthersPosts'      => false,
+                'canPublishOthersPosts'   => false,
+                'canDeletePublishedPosts' => false,
+                'canManageOptions'        => false,
+                'canManageWriters'        => false,
+                'canPublish'              => false,
+                'canEditOthers'           => false,
+                'canDeleteOthers'         => false,
+                'canManageTax'            => false,
+            ];
+        }
+
+        $is_cwm_manager = $role === 'content_writer_manager';
+        $can_manage_writers = user_can($user, 'manage_options')
+            || user_can($user, 'cwm_manage_writers')
+            || user_can($user, 'manage_content_writers')
+            || user_can($user, 'manage_writers')
+            || $is_cwm_manager;
+
+        return [
+            'canApplyWriter'          => in_array($role, ['subscriber', 'contributor'], true) || user_can($user, 'cwm_apply_writer'),
+            'canEditPosts'            => user_can($user, 'edit_posts') || $is_cwm_manager,
+            'canUploadFiles'          => user_can($user, 'upload_files') || $is_cwm_manager,
+            'canPublishPosts'         => user_can($user, 'publish_posts') || $is_cwm_manager,
+            'canEditOthersPosts'      => user_can($user, 'edit_others_posts') || $is_cwm_manager,
+            'canPublishOthersPosts'   => user_can($user, 'publish_others_posts') || user_can($user, 'edit_others_posts') || $is_cwm_manager,
+            'canDeletePublishedPosts' => user_can($user, 'delete_published_posts') || $is_cwm_manager,
+            'canManageOptions'        => user_can($user, 'manage_options'),
+            'canManageWriters'        => $can_manage_writers,
+            'canPublish'              => user_can($user, 'publish_posts') || $is_cwm_manager,
+            'canEditOthers'           => user_can($user, 'edit_others_posts') || $is_cwm_manager,
+            'canDeleteOthers'         => user_can($user, 'delete_others_posts') || $is_cwm_manager,
+            'canManageTax'            => user_can($user, 'manage_categories') || $is_cwm_manager,
+        ];
+    }
+
+    private static function sanitize_rich_html(string $html): string {
+        $cleaned = preg_replace('/<(script|iframe|svg|object|embed|form|style)\b[^>]*>.*?<\/\1>/is', '', $html) ?? '';
+        return wp_kses_post($cleaned);
+    }
+
+    private static function resolve_server_status(string $requested_status): string {
+        $normalized = sanitize_key($requested_status);
+        if (!current_user_can('publish_posts')) {
+            return $normalized === 'draft' ? 'draft' : 'pending';
+        }
+        $map = [
+            'draft'     => 'draft',
+            'pending'   => 'pending',
+            'published' => 'publish',
+            'publish'   => 'publish',
+            'rejected'  => 'rejected',
+            'scheduled' => 'future',
+            'future'    => 'future',
+            'private'   => 'private',
+        ];
+        return $map[$normalized] ?? 'pending';
+    }
+
+    private static function format_post(?WP_Post $post): array {
+        if (!$post) {
+            return [];
+        }
+        $rej = (string) get_post_meta($post->ID, '_shiva_rejection_reason', true);
+        if ($rej === '') {
+            $rej = (string) get_post_meta($post->ID, '_shiva_cms_rejection_reason', true);
+        }
+        $status = $post->post_status === 'publish'
+            ? 'published'
+            : ($post->post_status === 'future' ? 'scheduled' : $post->post_status);
+        if ($post->post_status === 'draft' && $rej !== '') {
+            $status = 'rejected';
+        }
+
+        return [
+            'id'               => (int) $post->ID,
+            'authorId'         => (int) $post->post_author,
+            'authorName'       => get_the_author_meta('display_name', $post->post_author),
+            'title'            => $post->post_title,
+            'contentHtml'      => wp_kses_post($post->post_content),
+            'excerpt'          => $post->post_excerpt,
+            'status'           => $status,
+            'date'             => $post->post_date_gmt,
+            'modified'         => $post->post_modified_gmt,
+            'link'             => get_permalink($post->ID),
+            'revision'         => max(1, (int) get_post_meta($post->ID, '_shiva_article_revision', true)),
+            'featuredImageUrl' => get_the_post_thumbnail_url($post->ID, 'large') ?: '',
+            'categoryIds'      => wp_get_post_categories($post->ID),
+            'tagNames'         => wp_get_post_tags($post->ID, ['fields' => 'names']),
+            'seoTitle'         => (string) get_post_meta($post->ID, 'rank_math_title', true),
+            'seoDescription'   => (string) get_post_meta($post->ID, 'rank_math_description', true),
+            'focusKeyword'     => (string) get_post_meta($post->ID, 'rank_math_focus_keyword', true),
+            'canonicalUrl'     => (string) get_post_meta($post->ID, 'rank_math_canonical_url', true),
+            'ogTitle'          => (string) get_post_meta($post->ID, 'rank_math_facebook_title', true),
+            'ogDescription'    => (string) get_post_meta($post->ID, 'rank_math_facebook_description', true),
+            'ogImageUrl'       => (string) get_post_meta($post->ID, 'rank_math_facebook_image', true),
+            'rejectionReason'  => $rej !== '' ? $rej : null,
+        ];
+    }
+
+    public static function login_with_password(WP_REST_Request $req): WP_REST_Response {
+        $params = $req->get_json_params() ?: [];
+        $username = trim((string) ($params['username'] ?? ($params['identifier'] ?? ($params['email'] ?? ''))));
+        $password = (string) ($params['password'] ?? '');
+
+        if ($username === '' || $password === '') {
+            return new WP_REST_Response(['message' => 'WordPress email/username and password are required.'], 400);
+        }
+
+        $ip_hash = substr(hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown') . '|' . strtolower($username)), 0, 20);
+        $fail_key = 'shiva_cms_login_fail_' . $ip_hash;
+        $fails = (int) get_transient($fail_key);
+        if ($fails >= 8) {
+            return new WP_REST_Response(['message' => 'Too many failed login attempts. Try again in 15 minutes.'], 429);
+        }
+
+        $user = wp_authenticate($username, $password);
+        if ((is_wp_error($user) || !($user instanceof WP_User)) && is_email($username)) {
+            $by_email = get_user_by('email', $username);
+            if ($by_email instanceof WP_User) {
+                $user = wp_authenticate($by_email->user_login, $password);
+            }
+        }
+
+        if (is_wp_error($user) || !($user instanceof WP_User)) {
+            set_transient($fail_key, $fails + 1, 15 * MINUTE_IN_SECONDS);
+            return new WP_REST_Response(['message' => 'Invalid WordPress email/username or password.'], 401);
+        }
+
+        delete_transient($fail_key);
+        if (self::is_suspended($user->ID)) {
+            return new WP_REST_Response(['message' => 'This WordPress account is suspended under Content Writer Manager rules.'], 403);
+        }
+
+        wp_set_current_user($user->ID);
+        $token = self::issue_user_token($user->ID);
+        $me_res = self::get_me();
+        $data = $me_res->get_data();
+        $data['token'] = $token;
+        return new WP_REST_Response($data, 200);
+    }
+
+    private static function fetch_google_x509_certs(string $cert_url, string $cache_key, bool $force_refresh = false): array {
+        if (!$force_refresh) {
+            $cached = get_transient($cache_key);
+            if (is_array($cached) && !empty($cached)) {
+                return $cached;
+            }
+        }
+        $res = wp_remote_get($cert_url, ['timeout' => 8]);
+        if (is_wp_error($res) || wp_remote_retrieve_response_code($res) !== 200) {
+            return [];
+        }
+        $body = json_decode((string) wp_remote_retrieve_body($res), true);
+        if (!is_array($body) || empty($body)) {
+            return [];
+        }
+        set_transient($cache_key, $body, 30 * MINUTE_IN_SECONDS);
+        return $body;
+    }
+
+    private static function verify_google_or_firebase_id_token(string $id_token): array|WP_Error {
+        if (!function_exists('openssl_verify')) {
+            return new WP_Error('shiva_openssl_missing', 'Server OpenSSL extension is required to verify Google tokens.', ['status' => 500]);
+        }
+
+        $parts = explode('.', trim($id_token));
+        if (count($parts) !== 3) {
+            return new WP_Error('shiva_invalid_jwt', 'Malformed Google identity token.', ['status' => 401]);
+        }
+
+        $header_raw = self::b64url_decode($parts[0]);
+        $claims_raw = self::b64url_decode($parts[1]);
+        $sig_bin = self::b64url_decode($parts[2]);
+        if ($header_raw === false || $claims_raw === false || $sig_bin === false) {
+            return new WP_Error('shiva_invalid_jwt', 'Invalid Google identity token encoding.', ['status' => 401]);
+        }
+
+        $header = json_decode($header_raw, true);
+        $claims = json_decode($claims_raw, true);
+        if (!is_array($header) || !is_array($claims)) {
+            return new WP_Error('shiva_invalid_jwt', 'Unreadable Google identity token claims.', ['status' => 401]);
+        }
+
+        $alg = (string) ($header['alg'] ?? '');
+        $kid = (string) ($header['kid'] ?? '');
+        if ($alg !== 'RS256' || $kid === '') {
+            return new WP_Error('shiva_invalid_jwt', 'Unsupported Google token signature algorithm.', ['status' => 401]);
+        }
+
+        $project_id = (string) apply_filters('shiva_cms_firebase_project_id', self::DEFAULT_FIREBASE_PROJECT_ID);
+        $google_client_id = (string) apply_filters('shiva_cms_google_client_id', self::DEFAULT_GOOGLE_CLIENT_ID);
+        $iss = (string) ($claims['iss'] ?? '');
+        $aud = (string) ($claims['aud'] ?? '');
+
+        $cert_url = '';
+        $cache_key = '';
+        if ($iss === "https://securetoken.google.com/{$project_id}" && $aud === $project_id) {
+            $cert_url = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+            $cache_key = 'shiva_cms_fb_x509_certs';
+            $provider = (string) ($claims['firebase']['sign_in_provider'] ?? '');
+            if ($provider !== 'google.com') {
+                return new WP_Error('shiva_google_provider_required', 'Token must originate from Google Sign-In.', ['status' => 401]);
+            }
+        } elseif (in_array($iss, ['https://accounts.google.com', 'accounts.google.com'], true) && $aud === $google_client_id) {
+            $cert_url = 'https://www.googleapis.com/oauth2/v1/certs';
+            $cache_key = 'shiva_cms_google_x509_certs';
+        } else {
+            return new WP_Error('shiva_invalid_audience', 'Untrusted Google token issuer or project audience.', ['status' => 401]);
+        }
+
+        $now = time();
+        $exp = (int) ($claims['exp'] ?? 0);
+        $iat = (int) ($claims['iat'] ?? 0);
+        if ($exp < ($now - 30) || ($iat > 0 && $iat > ($now + 300))) {
+            return new WP_Error('shiva_token_expired', 'Google sign-in token expired. Please try again.', ['status' => 401]);
+        }
+
+        $sub = sanitize_text_field((string) ($claims['sub'] ?? ''));
+        $email = sanitize_email((string) ($claims['email'] ?? ''));
+        $email_verified = $claims['email_verified'] ?? false;
+        $is_verified = ($email_verified === true || $email_verified === 1 || $email_verified === 'true');
+        if ($sub === '' || !is_email($email) || !$is_verified) {
+            return new WP_Error('shiva_email_unverified', 'A verified Google email address is required.', ['status' => 401]);
+        }
+
+        $certs = self::fetch_google_x509_certs($cert_url, $cache_key, false);
+        if (empty($certs[$kid])) {
+            $certs = self::fetch_google_x509_certs($cert_url, $cache_key, true);
+        }
+        if (empty($certs[$kid]) || !is_string($certs[$kid])) {
+            return new WP_Error('shiva_cert_not_found', 'Could not locate matching Google signing certificate.', ['status' => 401]);
+        }
+
+        $verified = openssl_verify("{$parts[0]}.{$parts[1]}", $sig_bin, $certs[$kid], OPENSSL_ALGO_SHA256);
+        if ($verified !== 1) {
+            return new WP_Error('shiva_bad_signature', 'Invalid Google identity token signature.', ['status' => 401]);
+        }
+
+        return [
+            'sub'   => $sub,
+            'email' => $email,
+            'name'  => sanitize_text_field((string) ($claims['name'] ?? '')),
+        ];
+    }
+
+    private static function generate_unique_username(string $email, string $display_name): string {
+        $local = strstr($email, '@', true);
+        $base = sanitize_user((string) ($local ?: $display_name ?: 'wpuser'), true);
+        $base = strtolower((string) preg_replace('/[^a-z0-9._-]/i', '', $base));
+        if (strlen($base) < 3) {
+            $base = 'user' . wp_rand(100, 999);
+        }
+        $base = substr($base, 0, 36);
+        if (!username_exists($base)) {
+            return $base;
+        }
+        for ($i = 1; $i <= 25; $i++) {
+            $candidate = substr($base, 0, 30) . wp_rand(10, 9999);
+            if (!username_exists($candidate)) {
+                return $candidate;
+            }
+        }
+        return 'user' . wp_rand(100000, 999999);
+    }
+
+    public static function login_with_google(WP_REST_Request $req): WP_REST_Response {
+        $params = $req->get_json_params() ?: [];
+        $id_token = trim((string) ($params['idToken'] ?? ($params['token'] ?? '')));
+
+        if ($id_token === '' || strlen($id_token) > 8192) {
+            return new WP_REST_Response(['message' => 'Verified Google identity token is required.'], 400);
+        }
+
+        $ip_hash = substr(hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown') . '|google'), 0, 20);
+        $rate_key = 'shiva_cms_g_fail_' . $ip_hash;
+        $fails = (int) get_transient($rate_key);
+        if ($fails >= 12) {
+            return new WP_REST_Response(['message' => 'Too many failed Google sign-in attempts. Try again in 15 minutes.'], 429);
+        }
+
+        $verified = self::verify_google_or_firebase_id_token($id_token);
+        if (is_wp_error($verified)) {
+            set_transient($rate_key, $fails + 1, 15 * MINUTE_IN_SECONDS);
+            $err_data = $verified->get_error_data();
+            $status = is_array($err_data) && isset($err_data['status']) ? (int) $err_data['status'] : 401;
+            return new WP_REST_Response(['message' => $verified->get_error_message()], $status);
+        }
+
+        delete_transient($rate_key);
+        $email = $verified['email'];
+        $sub = $verified['sub'];
+        $display_name = $verified['name'];
+
+        $user = get_user_by('email', $email);
+        if (!($user instanceof WP_User)) {
+            $matched = get_users([
+                'meta_key'   => 'shiva_google_uid',
+                'meta_value' => $sub,
+                'number'     => 1,
+            ]);
+            if (!empty($matched) && $matched[0] instanceof WP_User) {
+                $user = $matched[0];
+            }
+        }
+
+        $created = false;
+        if (!($user instanceof WP_User)) {
+            $login = self::generate_unique_username($email, $display_name);
+            $new_id = wp_insert_user([
+                'user_login'   => $login,
+                'user_email'   => $email,
+                'user_pass'    => wp_generate_password(24, true, true),
+                'display_name' => $display_name !== '' ? $display_name : $login,
+                'role'         => 'subscriber',
+            ]);
+            if (is_wp_error($new_id)) {
+                return new WP_REST_Response(['message' => $new_id->get_error_message()], 400);
+            }
+            $user = get_userdata((int) $new_id);
+            if (!($user instanceof WP_User)) {
+                return new WP_REST_Response(['message' => 'Failed to load newly created WordPress account.'], 500);
+            }
+            update_user_meta($user->ID, 'shiva_google_uid', $sub);
+            update_user_meta($user->ID, 'shiva_auth_provider', 'google');
+            update_user_meta($user->ID, 'cwm_writer_status', '');
+            update_user_meta($user->ID, 'cwm_user_status', 'active');
+            $created = true;
+            if (function_exists('wp_new_user_notification')) {
+                wp_new_user_notification($user->ID, null, 'admin');
+            }
+            self::append_audit($user->ID, 'google_register_subscriber', 'user', (string) $user->ID, 'Auto-created WordPress Subscriber account via Google Sign-In');
+        } else {
+            if (self::is_suspended($user->ID)) {
+                return new WP_REST_Response([
+                    'message' => 'This WordPress account is suspended under Content Writer Manager rules.',
+                ], 403);
+            }
+            update_user_meta($user->ID, 'shiva_google_uid', $sub);
+            if ($display_name !== '' && empty($user->display_name)) {
+                wp_update_user(['ID' => $user->ID, 'display_name' => $display_name]);
+            }
+            self::append_audit($user->ID, 'google_login', 'user', (string) $user->ID, 'Signed in to WordPress via Google Sign-In');
+        }
+
+        wp_set_current_user($user->ID);
+        $token = self::issue_user_token($user->ID);
+        $me_res = self::get_me();
+        $data = $me_res->get_data();
+        $data['token'] = $token;
+        $data['created'] = $created;
+        return new WP_REST_Response($data, $created ? 201 : 200);
+    }
+
+    public static function forgot_password_request(WP_REST_Request $req): WP_REST_Response {
+        $params = $req->get_json_params() ?: [];
+        $identifier = trim((string) ($params['identifier'] ?? ($params['email'] ?? ($params['username'] ?? ''))));
+
+        if ($identifier === '') {
+            return new WP_REST_Response(['message' => 'Please enter your WordPress email address or username.'], 400);
+        }
+
+        $ip_hash = substr(hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown') . '|fp|' . strtolower($identifier)), 0, 20);
+        $rate_key = 'shiva_cms_fp_' . $ip_hash;
+        $attempts = (int) get_transient($rate_key);
+        if ($attempts >= 5) {
+            return new WP_REST_Response(['message' => 'Too many password reset requests. Please try again in 15 minutes.'], 429);
+        }
+        set_transient($rate_key, $attempts + 1, 15 * MINUTE_IN_SECONDS);
+
+        $user = is_email($identifier)
+            ? get_user_by('email', sanitize_email($identifier))
+            : get_user_by('login', sanitize_user($identifier, true));
+
+        if (!($user instanceof WP_User) && is_email($identifier)) {
+            $user = get_user_by('login', $identifier);
+        }
+
+        if ($user instanceof WP_User) {
+            if (self::is_suspended($user->ID)) {
+                return new WP_REST_Response([
+                    'message' => 'This WordPress account is suspended under Content Writer Manager rules.',
+                ], 403);
+            }
+
+            if (function_exists('retrieve_password')) {
+                $rp_result = retrieve_password($user->user_login);
+                if (is_wp_error($rp_result)) {
+                    return new WP_REST_Response([
+                        'message' => $rp_result->get_error_message() ?: 'Unable to send WordPress password reset email.',
+                    ], 500);
+                }
+            } else {
+                $key = get_password_reset_key($user);
+                if (is_wp_error($key)) {
+                    return new WP_REST_Response(['message' => $key->get_error_message()], 500);
+                }
+                $site_name = wp_specialchars_decode(get_option('blogname'), ENT_QUOTES);
+                $reset_url = network_site_url('wp-login.php?action=rp&key=' . rawurlencode($key) . '&login=' . rawurlencode($user->user_login), 'login');
+                $body = "Someone requested a password reset for your account on {$site_name}.\n\n"
+                    . "Username: {$user->user_login}\n\n"
+                    . "To reset your password, open this link:\n{$reset_url}\n\n"
+                    . "If you did not request this, you can safely ignore this email.\n";
+                $sent = wp_mail($user->user_email, "[{$site_name}] Password Reset", $body);
+                if (!$sent) {
+                    return new WP_REST_Response(['message' => 'WordPress could not send the password reset email. Check site mail configuration.'], 500);
+                }
+            }
+
+            self::append_audit($user->ID, 'forgot_password', 'user', (string) $user->ID, 'Requested WordPress password reset email');
+        }
+
+        return new WP_REST_Response([
+            'sent'    => true,
+            'message' => 'If a matching WordPress account exists, a password reset link has been sent to its registered WordPress email.',
+        ], 200);
+    }
+
+    public static function logout_token(): WP_REST_Response {
+        $uid = get_current_user_id();
+        if ($uid > 0) {
+            $ver = max(1, (int) get_user_meta($uid, 'shiva_cms_token_version', true));
+            update_user_meta($uid, 'shiva_cms_token_version', $ver + 1);
+        }
+        return new WP_REST_Response(['loggedOut' => true], 200);
+    }
+
+    public static function register_subscriber(WP_REST_Request $req): WP_REST_Response {
+        $params = $req->get_json_params() ?: [];
+        $username = sanitize_user((string) ($params['username'] ?? ''), true);
+        $email = sanitize_email((string) ($params['email'] ?? ''));
+        $password = (string) ($params['password'] ?? '');
+
+        if (strlen($username) < 2 || strlen($username) > 50) {
+            return new WP_REST_Response(['message' => 'Username must be 2-50 valid characters.'], 400);
+        }
+        if (!is_email($email)) {
+            return new WP_REST_Response(['message' => 'A valid email address is required.'], 400);
+        }
+        if (strlen($password) < 6 || strlen($password) > 128) {
+            return new WP_REST_Response(['message' => 'Password must be at least 6 characters.'], 400);
+        }
+        if (username_exists($username)) {
+            return new WP_REST_Response(['message' => 'This username is already taken.'], 409);
+        }
+        if (email_exists($email)) {
+            return new WP_REST_Response(['message' => 'An account with this email already exists.'], 409);
+        }
+
+        // Always assign 'subscriber' role regardless of client payload
+        $user_id = wp_insert_user([
+            'user_login'   => $username,
+            'user_email'   => $email,
+            'user_pass'    => $password,
+            'display_name' => $username,
+            'role'         => 'subscriber',
+        ]);
+
+        if (is_wp_error($user_id)) {
+            return new WP_REST_Response(['message' => $user_id->get_error_message()], 400);
+        }
+
+        update_user_meta($user_id, 'cwm_writer_status', '');
+        if (function_exists('wp_new_user_notification')) {
+            wp_new_user_notification($user_id, null, 'both');
+        }
+        self::append_audit($user_id, 'register_subscriber', 'user', (string) $user_id, 'Registered new subscriber account');
+
+        wp_set_current_user((int) $user_id);
+        $token = self::issue_user_token((int) $user_id);
+        $me_res = self::get_me();
+        $me_data = $me_res->get_data();
+        $me_data['token'] = $token;
+        return new WP_REST_Response($me_data, 201);
+    }
+
+    public static function get_me(): WP_REST_Response {
+        $user = wp_get_current_user();
+        $writer_status = (string) get_user_meta($user->ID, 'cwm_writer_status', true);
+        $user_status = self::is_suspended($user->ID) ? 'suspended' : ((string) get_user_meta($user->ID, 'cwm_user_status', true) ?: 'active');
+        $rej_type = (string) get_user_meta($user->ID, 'cwm_rejection_type', true);
+        $rej_expires = (int) get_user_meta($user->ID, 'cwm_rejection_expires', true);
+        $role_meta = self::raw_role_meta($user);
+
+        return new WP_REST_Response([
+            'id'                  => (int) $user->ID,
+            'username'            => $user->user_login,
+            'displayName'         => $user->display_name,
+            'email'               => $user->user_email,
+            'role'                => self::resolved_role($user),
+            'wpRoleRaw'           => $role_meta['wpRoleRaw'],
+            'wpRoleLabel'         => $role_meta['wpRoleLabel'],
+            'wpRoles'             => array_values((array) $user->roles),
+            'capabilities'        => self::user_capabilities($user),
+            'cwmWriterStatus'     => $writer_status ?: 'none',
+            'cwmUserStatus'       => $user_status,
+            'cwmControlled'       => true,
+            'cwmRejectionType'    => $rej_type ?: null,
+            'cwmRejectionDays'    => (int) get_user_meta($user->ID, 'cwm_rejection_days', true) ?: null,
+            'cwmRejectionExpires' => $rej_expires ?: null,
+            'cwmRejectionReason'  => (string) get_user_meta($user->ID, 'cwm_rejection_reason', true) ?: null,
+            'cwmApprovalNote'     => (string) get_user_meta($user->ID, 'cwm_approval_note', true) ?: null,
+            'seoPlugin'           => defined('RANK_MATH_VERSION') ? 'rank_math' : 'standard',
+            'xmlRpc'              => 'disabled',
+            'xmlRpcDisabled'      => true,
+        ], 200);
+    }
+
+    public static function get_writer_application(): WP_REST_Response {
+        $user = wp_get_current_user();
+        $user_id = $user->ID;
+        $role = self::resolved_role($user);
+        $writer_status = (string) get_user_meta($user_id, 'cwm_writer_status', true) ?: 'none';
+        $user_status = self::is_suspended($user_id) ? 'suspended' : ((string) get_user_meta($user_id, 'cwm_user_status', true) ?: 'active');
+        $rej_type = (string) get_user_meta($user_id, 'cwm_rejection_type', true) ?: null;
+        $rej_expires = (int) get_user_meta($user_id, 'cwm_rejection_expires', true) ?: null;
+
+        $can_apply = !in_array($role, ['editor', 'administrator', 'author', 'content_writer', 'content_writer_manager'], true)
+            && $user_status !== 'suspended'
+            && $writer_status !== 'pending'
+            && $writer_status !== 'approved'
+            && !($writer_status === 'rejected' && $rej_type === 'permanent')
+            && !($writer_status === 'rejected' && $rej_expires && time() < $rej_expires);
+
+        return new WP_REST_Response([
+            'role'             => $role,
+            'cwmWriterStatus'  => $writer_status,
+            'cwmUserStatus'    => $user_status,
+            'canApply'         => $can_apply,
+            'rejectionType'    => $rej_type,
+            'rejectionDays'    => (int) get_user_meta($user_id, 'cwm_rejection_days', true) ?: null,
+            'rejectionExpires' => $rej_expires,
+            'rejectionReason'  => (string) get_user_meta($user_id, 'cwm_rejection_reason', true) ?: null,
+            'approvalNote'     => (string) get_user_meta($user_id, 'cwm_approval_note', true) ?: null,
+            'application'      => [
+                'full_name'         => (string) get_user_meta($user_id, 'cwm_full_name', true),
+                'phone'             => (string) get_user_meta($user_id, 'cwm_phone', true),
+                'location'          => (string) get_user_meta($user_id, 'cwm_location', true),
+                'articles_per_week' => (string) get_user_meta($user_id, 'cwm_articles_per_week', true),
+                'working_hours'     => (string) get_user_meta($user_id, 'cwm_working_hours', true),
+                'employment_type'   => (string) get_user_meta($user_id, 'cwm_employment_type', true),
+                'experience'        => (string) get_user_meta($user_id, 'cwm_experience', true),
+                'samples'           => (string) get_user_meta($user_id, 'cwm_samples', true),
+                'application_date'  => (string) get_user_meta($user_id, 'cwm_application_date', true),
+            ],
+        ], 200);
+    }
+
+    public static function submit_writer_application(WP_REST_Request $req): WP_REST_Response {
+        $user = wp_get_current_user();
+        $user_id = $user->ID;
+        $role = self::resolved_role($user);
+
+        if (in_array($role, ['editor', 'administrator', 'content_writer_manager'], true)) {
+            return new WP_REST_Response(['message' => 'Managers, Editors, and Administrators already have full CMS access.'], 400);
+        }
+
+        $existing_status = (string) get_user_meta($user_id, 'cwm_writer_status', true);
+        if ($existing_status === 'pending') {
+            return new WP_REST_Response(['message' => 'Your writer application is already pending review.'], 409);
+        }
+        if ($existing_status === 'approved') {
+            return new WP_REST_Response(['message' => 'Your writer application is already approved.'], 409);
+        }
+
+        if ($existing_status === 'rejected') {
+            $rej_type = (string) get_user_meta($user_id, 'cwm_rejection_type', true);
+            if ($rej_type === 'permanent') {
+                return new WP_REST_Response(['message' => 'Your application was permanently rejected. You cannot re-apply.'], 403);
+            }
+            $expires = (int) get_user_meta($user_id, 'cwm_rejection_expires', true);
+            if ($expires > 0 && time() < $expires) {
+                $days_left = (int) ceil(($expires - time()) / DAY_IN_SECONDS);
+                return new WP_REST_Response(['message' => "You can re-apply after {$days_left} day(s)."], 403);
+            }
+        }
+
+        $params = $req->get_json_params() ?: [];
+        $required = [
+            'full_name'         => 'Full Name',
+            'phone'             => 'Phone',
+            'location'          => 'Location',
+            'articles_per_week' => 'Articles per week',
+            'working_hours'     => 'Working hours',
+            'employment_type'   => 'Employment type',
+            'experience'        => 'Experience',
+        ];
+        foreach ($required as $field => $label) {
+            if (empty($params[$field]) || !is_string($params[$field]) || trim($params[$field]) === '') {
+                return new WP_REST_Response(['message' => "{$label} is required."], 400);
+            }
+        }
+
+        $meta = [
+            'cwm_writer_status'     => 'pending',
+            'cwm_full_name'         => sanitize_text_field((string) $params['full_name']),
+            'cwm_phone'             => sanitize_text_field((string) $params['phone']),
+            'cwm_location'          => sanitize_text_field((string) $params['location']),
+            'cwm_articles_per_week' => sanitize_text_field((string) $params['articles_per_week']),
+            'cwm_working_hours'     => sanitize_text_field((string) $params['working_hours']),
+            'cwm_employment_type'   => sanitize_text_field((string) $params['employment_type']),
+            'cwm_experience'        => sanitize_textarea_field((string) $params['experience']),
+            'cwm_samples'           => sanitize_textarea_field((string) ($params['samples'] ?? '')),
+            'cwm_application_date'  => current_time('mysql'),
+        ];
+
+        foreach ($meta as $k => $v) {
+            update_user_meta($user_id, $k, $v);
+        }
+
+        delete_user_meta($user_id, 'cwm_rejection_type');
+        delete_user_meta($user_id, 'cwm_rejection_days');
+        delete_user_meta($user_id, 'cwm_rejection_expires');
+        delete_user_meta($user_id, 'cwm_rejection_reason');
+        delete_user_meta($user_id, 'cwm_rejection_note');
+
+        self::append_audit($user_id, 'cwm_apply_writer', 'user', (string) $user_id, 'Submitted CWM writer application');
+
+        return new WP_REST_Response([
+            'submitted'       => true,
+            'cwmWriterStatus' => 'pending',
+            'message'         => 'Writer application submitted and awaiting administrator review.',
+        ], 200);
+    }
+
+    public static function render_writer_apply_shortcode(): string {
+        if (!is_user_logged_in()) {
+            $login_url = wp_login_url(get_permalink() ?: home_url('/'));
+            return '<div style="padding:16px;border:1px solid #e2e8f0;border-radius:12px;background:#fff7ed;">'
+                . '<strong>Content Writer Application</strong><p style="margin:8px 0;">Please sign in with your Subscriber account to apply as a Content Writer.</p>'
+                . '<a href="' . esc_url($login_url) . '" style="display:inline-block;padding:8px 16px;background:#ea580c;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Sign In to Apply</a>'
+                . '</div>';
+        }
+
+        $user = wp_get_current_user();
+        $user_id = $user->ID;
+        $status = (string) get_user_meta($user_id, 'cwm_writer_status', true) ?: 'none';
+        $user_status = (string) get_user_meta($user_id, 'cwm_user_status', true) ?: 'active';
+        $role = self::resolved_role($user);
+
+        if ($user_status === 'suspended') {
+            return '<div style="padding:16px;border:1px solid #fecaca;border-radius:12px;background:#fef2f2;color:#991b1b;">Your account is currently suspended and cannot submit writer applications.</div>';
+        }
+        if (in_array($role, ['editor', 'administrator', 'author', 'content_writer', 'content_writer_manager'], true) || $status === 'approved') {
+            return '<div style="padding:16px;border:1px solid #bbf7d0;border-radius:12px;background:#f0fdf4;color:#166534;">You already have writer publishing privileges (' . esc_html($role) . ').</div>';
+        }
+        if ($status === 'pending') {
+            return '<div style="padding:16px;border:1px solid #fde68a;border-radius:12px;background:#fffbeb;color:#92400e;">Your Content Writer application is currently <strong>pending review</strong>.</div>';
+        }
+
+        $nonce = wp_create_nonce('wp_rest');
+        $endpoint = esc_url_raw(rest_url(self::NAMESPACE_V1 . '/writer-apply'));
+        $full_name = esc_attr((string) (get_user_meta($user_id, 'cwm_full_name', true) ?: $user->display_name));
+
+        ob_start();
+        ?>
+        <form id="shiva-writer-apply-form" style="max-width:640px;padding:20px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff;">
+            <h3 style="margin-top:0;">Apply to Become a Content Writer</h3>
+            <p style="font-size:13px;color:#475569;">Current role: <strong><?php echo esc_html($role); ?></strong></p>
+            <div style="display:grid;gap:12px;">
+                <input type="text" name="full_name" required placeholder="Full Name *" value="<?php echo $full_name; ?>" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;" />
+                <input type="tel" name="phone" required placeholder="Phone Number *" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;" />
+                <input type="text" name="location" required placeholder="Location (City / District) *" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;" />
+                <select name="articles_per_week" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;">
+                    <option value="1-2">1-2 articles / week</option>
+                    <option value="3-5" selected>3-5 articles / week</option>
+                    <option value="5-10">5-10 articles / week</option>
+                    <option value="10+">10+ articles / week</option>
+                </select>
+                <select name="working_hours" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;">
+                    <option value="1-2 hours/day">1-2 hours/day</option>
+                    <option value="2-4 hours/day" selected>2-4 hours/day</option>
+                    <option value="4-6 hours/day">4-6 hours/day</option>
+                    <option value="Full-time">Full-time</option>
+                </select>
+                <select name="employment_type" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;">
+                    <option value="Freelance" selected>Freelance</option>
+                    <option value="Part-time">Part-time</option>
+                    <option value="Full-time">Full-time</option>
+                </select>
+                <textarea name="experience" required rows="3" placeholder="Writing Experience &amp; Topics *" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;"></textarea>
+                <textarea name="samples" rows="2" placeholder="Sample Article Links (Optional)" style="padding:10px;border:1px solid #cbd5e1;border-radius:8px;"></textarea>
+                <button type="submit" style="padding:10px 18px;background:#ea580c;color:#fff;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Submit Writer Application</button>
+                <div id="shiva-writer-apply-msg" style="font-size:13px;"></div>
+            </div>
+        </form>
+        <script>
+        (function(){
+            var form = document.getElementById('shiva-writer-apply-form');
+            var msg = document.getElementById('shiva-writer-apply-msg');
+            if (!form) return;
+            form.addEventListener('submit', function(e){
+                e.preventDefault();
+                msg.textContent = 'Submitting...';
+                var data = {};
+                new FormData(form).forEach(function(v, k){ data[k] = v; });
+                fetch(<?php echo wp_json_encode($endpoint); ?>, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': <?php echo wp_json_encode($nonce); ?> },
+                    body: JSON.stringify(data)
+                }).then(function(r){ return r.json().then(function(j){ return { ok: r.ok, body: j }; }); })
+                .then(function(res){
+                    msg.style.color = res.ok ? '#166534' : '#991b1b';
+                    msg.textContent = res.body.message || (res.ok ? 'Submitted!' : 'Submission failed.');
+                    if (res.ok) form.reset();
+                }).catch(function(){
+                    msg.style.color = '#991b1b';
+                    msg.textContent = 'Network error submitting application.';
+                });
+            });
+        })();
+        </script>
+        <?php
+        return (string) ob_get_clean();
+    }
+
+    public static function render_user_profile_cwm_fields(WP_User $user): void {
+        if (!current_user_can('edit_user', $user->ID)) {
+            return;
+        }
+        $writer_status = (string) get_user_meta($user->ID, 'cwm_writer_status', true) ?: 'none';
+        $user_status = (string) get_user_meta($user->ID, 'cwm_user_status', true) ?: 'active';
+        $app_date = (string) get_user_meta($user->ID, 'cwm_application_date', true);
+        echo '<h2>Content Writer Manager (Shiva Blog CMS)</h2>';
+        echo '<table class="form-table" role="presentation"><tbody>';
+        echo '<tr><th>Writer Status</th><td><code>' . esc_html($writer_status) . '</code></td></tr>';
+        echo '<tr><th>Account Status</th><td><code>' . esc_html($user_status) . '</code></td></tr>';
+        if ($app_date !== '') {
+            echo '<tr><th>Application Date</th><td>' . esc_html($app_date) . '</td></tr>';
+            echo '<tr><th>Phone / Location</th><td>' . esc_html((string) get_user_meta($user->ID, 'cwm_phone', true)) . ' · ' . esc_html((string) get_user_meta($user->ID, 'cwm_location', true)) . '</td></tr>';
+        }
+        echo '</tbody></table>';
+    }
+
+    public static function get_dashboard(): WP_REST_Response {
+        $user = wp_get_current_user();
+        $is_reviewer = current_user_can('edit_others_posts');
+        $args = [
+            'post_type'      => 'post',
+            'posts_per_page' => 100,
+            'post_status'    => ['publish', 'pending', 'draft', 'rejected', 'future', 'private'],
+        ];
+        if (!$is_reviewer) {
+            $args['author'] = $user->ID;
+        }
+        $query = new WP_Query($args);
+        $counts = [
+            'total'     => 0,
+            'published' => 0,
+            'pending'   => 0,
+            'drafts'    => 0,
+            'rejected'  => 0,
+            'scheduled' => 0,
+            'private'   => 0,
+        ];
+        foreach ($query->posts as $post) {
+            $counts['total']++;
+            if ($post->post_status === 'publish') {
+                $counts['published']++;
+            } elseif ($post->post_status === 'pending') {
+                $counts['pending']++;
+            } elseif ($post->post_status === 'rejected') {
+                $counts['rejected']++;
+            } elseif ($post->post_status === 'future') {
+                $counts['scheduled']++;
+            } elseif ($post->post_status === 'private') {
+                $counts['private']++;
+            } elseif ($post->post_status === 'draft') {
+                $rej = get_post_meta($post->ID, '_shiva_rejection_reason', true) ?: get_post_meta($post->ID, '_shiva_cms_rejection_reason', true);
+                if (!empty($rej)) {
+                    $counts['rejected']++;
+                } else {
+                    $counts['drafts']++;
+                }
+            }
+        }
+
+        $recent = array_slice($query->posts, 0, 10);
+
+        return new WP_REST_Response([
+            'total'     => $counts['total'],
+            'published' => $counts['published'],
+            'pending'   => $counts['pending'],
+            'drafts'    => $counts['drafts'],
+            'rejected'  => $counts['rejected'],
+            'scheduled' => $counts['scheduled'],
+            'private'   => $counts['private'],
+            'scope'     => $is_reviewer ? 'all' : 'author_only',
+            'stats'     => $is_reviewer ? [
+                'published' => $counts['published'],
+                'pending'   => $counts['pending'],
+                'draft'     => $counts['drafts'],
+                'rejected'  => $counts['rejected'],
+                'scheduled' => $counts['scheduled'],
+                'private'   => $counts['private'],
+            ] : [
+                'mySubmissions' => $counts['total'],
+            ],
+            'recent'    => array_map([__CLASS__, 'format_post'], $recent),
+        ], 200);
+    }
+
+    public static function list_articles(WP_REST_Request $req): WP_REST_Response {
+        $user = wp_get_current_user();
+        $page = max(1, (int) $req->get_param('page'));
+        $per_page = max(1, min(100, (int) ($req->get_param('per_page') ?: 25)));
+        $status_param = sanitize_key((string) $req->get_param('status'));
+
+        $status_map = [
+            'published' => ['publish'],
+            'pending'   => ['pending'],
+            'draft'     => ['draft'],
+            'rejected'  => ['rejected', 'draft'],
+            'scheduled' => ['future'],
+            'private'   => ['private'],
+        ];
+        $post_statuses = $status_map[$status_param] ?? ['publish', 'pending', 'draft', 'rejected', 'future', 'private'];
+
+        $args = [
+            'post_type'      => 'post',
+            'paged'          => $page,
+            'posts_per_page' => $per_page,
+            'post_status'    => $post_statuses,
+            'orderby'        => sanitize_key((string) ($req->get_param('orderby') ?: 'modified')),
+            'order'          => strtoupper((string) $req->get_param('order')) === 'ASC' ? 'ASC' : 'DESC',
+        ];
+        if (!current_user_can('edit_others_posts')) {
+            $args['author'] = $user->ID;
+        }
+        if ($search = sanitize_text_field((string) $req->get_param('search'))) {
+            $args['s'] = $search;
+        }
+        if ($cat = absint($req->get_param('category'))) {
+            $args['cat'] = $cat;
+        }
+
+        $q = new WP_Query($args);
+        $items = [];
+        foreach ($q->posts as $p) {
+            $formatted = self::format_post($p);
+            if ($status_param === 'rejected' && $formatted['status'] !== 'rejected') {
+                continue;
+            }
+            $items[] = $formatted;
+        }
+
+        return new WP_REST_Response([
+            'articles'   => $items,
+            'total'      => (int) $q->found_posts,
+            'totalPages' => (int) $q->max_num_pages,
+        ], 200);
+    }
+
+    public static function get_article(WP_REST_Request $req): WP_REST_Response {
+        $post_id = absint($req->get_param('id'));
+        $post = get_post($post_id);
+        if (!$post || $post->post_type !== 'post') {
+            return new WP_REST_Response(['message' => 'Article not found', 'error' => 'Article not found'], 404);
+        }
+        $user = wp_get_current_user();
+        if ((int) $post->post_author !== $user->ID && !current_user_can('edit_others_posts')) {
+            return new WP_REST_Response(['message' => 'Forbidden: you can only view your own articles.'], 403);
+        }
+        return new WP_REST_Response(self::format_post($post), 200);
+    }
+
+    public static function upsert_article(WP_REST_Request $req): WP_REST_Response {
+        $user = wp_get_current_user();
+        $post_id = absint($req->get_param('id'));
+        $params = $req->get_json_params() ?: [];
+
+        $existing = null;
+        if ($post_id > 0) {
+            $existing = get_post($post_id);
+            if (!$existing || $existing->post_type !== 'post') {
+                return new WP_REST_Response(['message' => 'Article not found'], 404);
+            }
+            if ((int) $existing->post_author !== $user->ID && !current_user_can('edit_others_posts')) {
+                return new WP_REST_Response(['message' => 'Forbidden: you can only edit your own articles.'], 403);
+            }
+            if ($existing->post_status === 'publish' && !current_user_can('edit_published_posts')) {
+                return new WP_REST_Response(['message' => 'Forbidden: your role cannot edit published articles.'], 403);
+            }
+
+            // Revision conflict detection when expectedRevision is supplied
+            $current_rev = max(1, (int) get_post_meta($post_id, '_shiva_article_revision', true));
+            if (isset($params['expectedRevision']) && is_numeric($params['expectedRevision'])) {
+                $expected_rev = (int) $params['expectedRevision'];
+                if ($current_rev > $expected_rev) {
+                    return new WP_REST_Response([
+                        'message'       => 'Revision conflict detected on server.',
+                        'error'         => 'Revision conflict detected on server.',
+                        'serverArticle' => self::format_post($existing),
+                    ], 409);
+                }
+            }
+        }
+
+        $title = sanitize_text_field((string) ($params['title'] ?? ($existing ? $existing->post_title : '')));
+        if ($title === '') {
+            return new WP_REST_Response(['message' => 'Title is required', 'error' => 'Title is required'], 400);
+        }
+
+        $requested_status = (string) ($params['status'] ?? ($existing ? $existing->post_status : 'pending'));
+        $wp_status = self::resolve_server_status($requested_status);
+
+        $post_data = [
+            'post_title'   => $title,
+            'post_content' => isset($params['contentHtml'])
+                ? self::sanitize_rich_html((string) $params['contentHtml'])
+                : ($existing ? $existing->post_content : ''),
+            'post_excerpt' => isset($params['excerpt'])
+                ? sanitize_textarea_field((string) $params['excerpt'])
+                : ($existing ? $existing->post_excerpt : ''),
+            'post_status'  => $wp_status,
+            'post_type'    => 'post',
+        ];
+
+        if ($wp_status === 'future' && !empty($params['scheduledAt'])) {
+            $ts = strtotime((string) $params['scheduledAt']);
+            if ($ts !== false) {
+                $gmt_date = gmdate('Y-m-d H:i:s', $ts);
+                $post_data['post_date_gmt'] = $gmt_date;
+                $post_data['post_date'] = get_date_from_gmt($gmt_date);
+            }
+        }
+
+        if ($post_id > 0) {
+            $post_data['ID'] = $post_id;
+            $saved_id = wp_update_post($post_data, true);
+        } else {
+            $post_data['post_author'] = $user->ID;
+            $saved_id = wp_insert_post($post_data, true);
+        }
+
+        if (is_wp_error($saved_id)) {
+            return new WP_REST_Response(['message' => $saved_id->get_error_message()], 400);
+        }
+
+        $next_rev = $post_id > 0
+            ? max(1, (int) get_post_meta($saved_id, '_shiva_article_revision', true)) + 1
+            : 1;
+        update_post_meta($saved_id, '_shiva_article_revision', (string) $next_rev);
+
+        self::apply_taxonomies_and_seo($saved_id, $params);
+        delete_post_meta($saved_id, '_shiva_rejection_reason');
+        delete_post_meta($saved_id, '_shiva_cms_rejection_reason');
+
+        self::append_audit(
+            $user->ID,
+            $post_id > 0 ? 'update_article' : 'create_article',
+            'article',
+            (string) $saved_id,
+            "Saved post ({$wp_status}, rev {$next_rev})"
+        );
+
+        if ($post_id === 0 && $wp_status === 'pending') {
+            self::dispatch_fcm(
+                'vacancies',
+                "New Submission: {$title}",
+                'A contributor submitted an article for review.',
+                $saved_id,
+                get_permalink($saved_id) ?: home_url('/')
+            );
+        } elseif ($wp_status === 'publish' && (!$existing || $existing->post_status !== 'publish')) {
+            self::dispatch_fcm(
+                'new_posts',
+                $title,
+                'Published on Shiva Blog',
+                $saved_id,
+                get_permalink($saved_id) ?: home_url('/')
+            );
+        }
+
+        return new WP_REST_Response(self::format_post(get_post($saved_id)), $post_id > 0 ? 200 : 201);
+    }
+
+    public static function trash_article(WP_REST_Request $req): WP_REST_Response {
+        $user = wp_get_current_user();
+        $post_id = absint($req->get_param('id'));
+        $existing = get_post($post_id);
+        if (!$existing || $existing->post_type !== 'post') {
+            return new WP_REST_Response(['message' => 'Article not found'], 404);
+        }
+        if ((int) $existing->post_author !== $user->ID && !current_user_can('delete_others_posts')) {
+            return new WP_REST_Response(['message' => 'Forbidden: cannot delete another author\'s article.'], 403);
+        }
+        if ($existing->post_status === 'publish' && !current_user_can('delete_published_posts')) {
+            return new WP_REST_Response(['message' => 'Forbidden: your role cannot delete published articles.'], 403);
+        }
+        $trashed = wp_trash_post($post_id);
+        if (!$trashed) {
+            return new WP_REST_Response(['message' => 'Failed to move article to Trash.'], 500);
+        }
+        self::append_audit($user->ID, 'trash_article', 'article', (string) $post_id, 'Moved post to Trash');
+        return new WP_REST_Response(['trashed' => true, 'id' => $post_id], 200);
+    }
+
+    public static function review_article(WP_REST_Request $req): WP_REST_Response {
+        $user = wp_get_current_user();
+        $post_id = absint($req->get_param('id'));
+        $post = get_post($post_id);
+        if (!$post || $post->post_type !== 'post') {
+            return new WP_REST_Response(['message' => 'Article not found'], 404);
+        }
+
+        $params = $req->get_json_params() ?: [];
+        $decision = sanitize_key((string) ($params['decision'] ?? ''));
+
+        if (!in_array($decision, ['approve', 'approve_publish', 'reject', 'needs_revision'], true)) {
+            return new WP_REST_Response(['message' => 'decision must be approve, approve_publish, reject, or needs_revision'], 400);
+        }
+
+        $next_status = match ($decision) {
+            'approve', 'approve_publish' => 'publish',
+            'reject'                     => 'rejected',
+            'needs_revision'             => 'draft',
+        };
+
+        $current_rev = max(1, (int) get_post_meta($post_id, '_shiva_article_revision', true));
+        wp_update_post(['ID' => $post_id, 'post_status' => $next_status]);
+        update_post_meta($post_id, '_shiva_article_revision', (string) ($current_rev + 1));
+        update_post_meta($post_id, '_shiva_reviewed_by', (string) $user->ID);
+        update_post_meta($post_id, '_shiva_reviewed_at', gmdate('c'));
+
+        if ($next_status === 'publish') {
+            delete_post_meta($post_id, '_shiva_rejection_reason');
+            delete_post_meta($post_id, '_shiva_cms_rejection_reason');
+            self::append_audit($user->ID, 'editorial_approve', 'article', (string) $post_id, "Editorial decision {$decision}");
+            self::dispatch_fcm('new_posts', $post->post_title, 'Published on Shiva Blog', $post_id, get_permalink($post_id) ?: home_url('/'));
+
+            $formatted = self::format_post(get_post($post_id));
+            $formatted['reviewed'] = true;
+            return new WP_REST_Response($formatted, 200);
+        }
+
+        $reason = sanitize_textarea_field((string) ($params['reason'] ?? 'Needs revision per editorial guidelines.'));
+        update_post_meta($post_id, '_shiva_rejection_reason', $reason);
+        update_post_meta($post_id, '_shiva_cms_rejection_reason', $reason);
+        self::append_audit($user->ID, "editorial_{$decision}", 'article', (string) $post_id, "Editorial decision {$decision}: {$reason}");
+
+        $formatted = self::format_post(get_post($post_id));
+        $formatted['reviewed'] = true;
+        $formatted['status'] = $decision === 'needs_revision' ? 'draft' : 'rejected';
+        $formatted['reason'] = $reason;
+        return new WP_REST_Response($formatted, 200);
+    }
+
+    public static function upload_media(WP_REST_Request $req): WP_REST_Response {
+        $files = $req->get_file_params();
+        if (empty($files['file'])) {
+            return new WP_REST_Response(['message' => 'Missing image file', 'error' => 'Missing image file'], 400);
+        }
+
+        $file = $files['file'];
+        if ((int) ($file['size'] ?? 0) > 5 * 1024 * 1024) {
+            return new WP_REST_Response(['message' => 'Image exceeds 5 MB upload limit', 'error' => 'Image exceeds 5 MB upload limit'], 413);
+        }
+
+        $allowed_mimes = ['jpg|jpeg|jpe' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp', 'gif' => 'image/gif'];
+        $checked = wp_check_filetype_and_ext($file['tmp_name'], $file['name'], $allowed_mimes);
+        if (empty($checked['type']) || !in_array($checked['type'], array_values($allowed_mimes), true)) {
+            return new WP_REST_Response(['message' => 'Unsupported or unsafe file type. Only JPEG, PNG, WebP, and GIF images are allowed.'], 415);
+        }
+
+        if (function_exists('finfo_open') && !empty($file['tmp_name'])) {
+            $finfo = finfo_open(FILEINFO_MIME_TYPE);
+            $real_mime = $finfo ? finfo_file($finfo, $file['tmp_name']) : false;
+            if ($finfo) {
+                finfo_close($finfo);
+            }
+            if ($real_mime && !in_array($real_mime, array_values($allowed_mimes), true)) {
+                return new WP_REST_Response(['message' => 'Rejected file whose binary signature does not match an allowed image format.'], 415);
+            }
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/media.php';
+
+        $attachment_id = media_handle_sideload($file, 0, sanitize_text_field((string) $req->get_param('title')));
+        if (is_wp_error($attachment_id)) {
+            return new WP_REST_Response(['message' => $attachment_id->get_error_message()], 400);
+        }
+
+        $alt = sanitize_text_field((string) $req->get_param('altText'));
+        $caption = sanitize_textarea_field((string) $req->get_param('caption'));
+        if ($alt !== '') {
+            update_post_meta($attachment_id, '_wp_attachment_image_alt', $alt);
+        }
+        if ($caption !== '') {
+            wp_update_post(['ID' => $attachment_id, 'post_excerpt' => $caption]);
+        }
+
+        self::append_audit(get_current_user_id(), 'upload_media', 'media', (string) $attachment_id, 'Uploaded validated image asset');
+
+        return new WP_REST_Response([
+            'id'       => (int) $attachment_id,
+            'url'      => wp_get_attachment_url($attachment_id),
+            'mimeType' => $checked['type'],
+            'altText'  => $alt,
+            'caption'  => $caption,
+        ], 201);
+    }
+
+    private static function apply_taxonomies_and_seo(int $post_id, array $params): void {
+        if (!empty($params['categoryIds']) && is_array($params['categoryIds'])) {
+            wp_set_post_categories($post_id, array_slice(array_map('absint', $params['categoryIds']), 0, 10));
+        }
+        if (isset($params['tagNames']) && is_array($params['tagNames'])) {
+            $tags = array_map('sanitize_text_field', array_slice($params['tagNames'], 0, 15));
+            wp_set_post_tags($post_id, $tags, false);
+        }
+        if (!empty($params['featuredMediaId']) && is_numeric($params['featuredMediaId'])) {
+            set_post_thumbnail($post_id, absint($params['featuredMediaId']));
+        }
+
+        $seo_map = [
+            'seoTitle'       => 'rank_math_title',
+            'seoDescription' => 'rank_math_description',
+            'focusKeyword'   => 'rank_math_focus_keyword',
+            'canonicalUrl'   => 'rank_math_canonical_url',
+            'ogTitle'        => 'rank_math_facebook_title',
+            'ogDescription'  => 'rank_math_facebook_description',
+            'ogImageUrl'     => 'rank_math_facebook_image',
+        ];
+        foreach ($seo_map as $param_key => $meta_key) {
+            if (isset($params[$param_key])) {
+                $val = str_contains($param_key, 'Url')
+                    ? esc_url_raw((string) $params[$param_key])
+                    : sanitize_text_field((string) $params[$param_key]);
+                update_post_meta($post_id, $meta_key, $val);
+            }
+        }
+    }
+
+    public static function list_cwm_users(): WP_REST_Response {
+        $users = get_users([
+            'number'  => 150,
+            'orderby' => 'registered',
+            'order'   => 'DESC',
+        ]);
+        $items = [];
+        foreach ($users as $u) {
+            $writer_status = (string) get_user_meta($u->ID, 'cwm_writer_status', true);
+            $user_status = self::is_suspended($u->ID) ? 'suspended' : ((string) get_user_meta($u->ID, 'cwm_user_status', true) ?: 'active');
+            $role_meta = self::raw_role_meta($u);
+            $items[] = [
+                'id'                  => (int) $u->ID,
+                'username'            => $u->user_login,
+                'displayName'         => $u->display_name,
+                'email'               => $u->user_email,
+                'role'                => self::resolved_role($u),
+                'wpRoleRaw'           => $role_meta['wpRoleRaw'],
+                'wpRoleLabel'         => $role_meta['wpRoleLabel'],
+                'wpRoles'             => array_values((array) $u->roles),
+                'cwmWriterStatus'     => $writer_status ?: 'none',
+                'cwmUserStatus'       => $user_status,
+                'fullName'            => (string) get_user_meta($u->ID, 'cwm_full_name', true),
+                'phone'               => (string) get_user_meta($u->ID, 'cwm_phone', true),
+                'location'            => (string) get_user_meta($u->ID, 'cwm_location', true),
+                'articlesPerWeek'     => (string) get_user_meta($u->ID, 'cwm_articles_per_week', true),
+                'workingHours'        => (string) get_user_meta($u->ID, 'cwm_working_hours', true),
+                'employmentType'      => (string) get_user_meta($u->ID, 'cwm_employment_type', true),
+                'experience'          => (string) get_user_meta($u->ID, 'cwm_experience', true),
+                'samples'             => (string) get_user_meta($u->ID, 'cwm_samples', true),
+                'applicationDate'     => (string) get_user_meta($u->ID, 'cwm_application_date', true),
+                'rejectionType'       => (string) get_user_meta($u->ID, 'cwm_rejection_type', true) ?: null,
+                'rejectionDays'       => (int) get_user_meta($u->ID, 'cwm_rejection_days', true) ?: null,
+                'rejectionReason'     => (string) get_user_meta($u->ID, 'cwm_rejection_reason', true) ?: null,
+            ];
+        }
+        return new WP_REST_Response(['users' => $items], 200);
+    }
+
+    private static function resolve_wp_role_slug(array $candidates, string $fallback = 'subscriber'): string {
+        foreach ($candidates as $slug) {
+            if (get_role($slug)) {
+                return $slug;
+            }
+        }
+        return $fallback;
+    }
+
+    public static function perform_cwm_action(WP_REST_Request $req): WP_REST_Response {
+        $admin = wp_get_current_user();
+        $target_id = absint($req->get_param('id'));
+        $target = get_userdata($target_id);
+        if (!$target) {
+            return new WP_REST_Response(['message' => 'User not found'], 404);
+        }
+
+        $params = $req->get_json_params() ?: [];
+        $action = sanitize_key((string) ($params['action'] ?? ''));
+
+        switch ($action) {
+            case 'approve_writer':
+                $note = sanitize_textarea_field((string) ($params['custom_note'] ?? ''));
+                $target_role = sanitize_key((string) ($params['target_role'] ?? 'content_writer'));
+                $role_to_assign = $target_role === 'author'
+                    ? 'author'
+                    : self::resolve_wp_role_slug(['content_writer', 'cwm_writer', 'cwm_content_writer'], 'author');
+                update_user_meta($target_id, 'cwm_writer_status', 'approved');
+                update_user_meta($target_id, 'cwm_approval_date', current_time('mysql'));
+                if ($note !== '') update_user_meta($target_id, 'cwm_approval_note', $note);
+                else delete_user_meta($target_id, 'cwm_approval_note');
+                delete_user_meta($target_id, 'cwm_rejection_type');
+                delete_user_meta($target_id, 'cwm_rejection_days');
+                delete_user_meta($target_id, 'cwm_rejection_expires');
+                delete_user_meta($target_id, 'cwm_rejection_reason');
+                delete_user_meta($target_id, 'cwm_rejection_note');
+                $target->set_role($role_to_assign);
+                self::append_audit($admin->ID, 'cwm_approve_writer', 'user', (string) $target_id, "Approved CWM writer application ({$role_to_assign})");
+                break;
+
+            case 'reject_writer':
+                $reason = sanitize_textarea_field((string) ($params['reason'] ?? ''));
+                $note = sanitize_textarea_field((string) ($params['note'] ?? ''));
+                $rej_type = sanitize_key((string) ($params['rejection_type'] ?? 'temporary'));
+                if (!in_array($rej_type, ['temporary', 'permanent'], true)) $rej_type = 'temporary';
+                $days = ($rej_type === 'temporary') ? max(1, min(365, (int) ($params['rejection_days'] ?? 30))) : 0;
+
+                update_user_meta($target_id, 'cwm_writer_status', 'rejected');
+                update_user_meta($target_id, 'cwm_rejection_date', current_time('mysql'));
+                update_user_meta($target_id, 'cwm_rejection_reason', $reason);
+                update_user_meta($target_id, 'cwm_rejection_note', $note);
+                update_user_meta($target_id, 'cwm_rejection_type', $rej_type);
+                update_user_meta($target_id, 'cwm_rejection_days', $days);
+                if ($rej_type === 'permanent') {
+                    delete_user_meta($target_id, 'cwm_rejection_expires');
+                } else {
+                    update_user_meta($target_id, 'cwm_rejection_expires', time() + ($days * DAY_IN_SECONDS));
+                }
+                if (array_intersect(['author', 'content_writer', 'cwm_writer', 'cwm_content_writer', 'content_writer_manager', 'cwm_manager', 'contributor', 'editor'], (array) $target->roles)) {
+                    $target->set_role('subscriber');
+                }
+                self::append_audit($admin->ID, 'cwm_reject_writer', 'user', (string) $target_id, "Rejected CWM application ({$rej_type})");
+                break;
+
+            case 'remove_writer_role':
+                update_user_meta($target_id, 'cwm_writer_status', 'removed');
+                $target->set_role('subscriber');
+                self::append_audit($admin->ID, 'cwm_remove_writer', 'user', (string) $target_id, 'Removed writer role');
+                break;
+
+            case 'make_writer':
+                $target->set_role('author');
+                update_user_meta($target_id, 'cwm_writer_status', 'approved');
+                self::append_audit($admin->ID, 'cwm_make_writer', 'user', (string) $target_id, 'Promoted to author');
+                break;
+
+            case 'make_contributor':
+                $target->set_role('contributor');
+                self::append_audit($admin->ID, 'cwm_make_contributor', 'user', (string) $target_id, 'Set role to contributor');
+                break;
+
+            case 'make_content_writer':
+                $role_to_set = self::resolve_wp_role_slug(['content_writer', 'cwm_writer', 'cwm_content_writer'], 'author');
+                $target->set_role($role_to_set);
+                update_user_meta($target_id, 'cwm_writer_status', 'approved');
+                self::append_audit($admin->ID, 'cwm_make_content_writer', 'user', (string) $target_id, "Set role to {$role_to_set}");
+                break;
+
+            case 'make_content_writer_manager':
+                $role_to_set = self::resolve_wp_role_slug(['content_writer_manager', 'cwm_manager', 'writer_manager'], 'editor');
+                $target->set_role($role_to_set);
+                update_user_meta($target_id, 'cwm_writer_status', 'approved');
+                self::append_audit($admin->ID, 'cwm_make_content_writer_manager', 'user', (string) $target_id, "Set role to {$role_to_set}");
+                break;
+
+            case 'make_editor':
+                $target->set_role('editor');
+                update_user_meta($target_id, 'cwm_writer_status', 'approved');
+                self::append_audit($admin->ID, 'cwm_make_editor', 'user', (string) $target_id, 'Promoted to editor');
+                break;
+
+            case 'make_subscriber':
+                if ($target_id === $admin->ID) {
+                    return new WP_REST_Response(['message' => 'Cannot downgrade yourself to subscriber.'], 400);
+                }
+                $target->set_role('subscriber');
+                self::append_audit($admin->ID, 'cwm_make_subscriber', 'user', (string) $target_id, 'Downgraded to subscriber');
+                break;
+
+            case 'suspend_user':
+                if ($target_id === $admin->ID || in_array('administrator', (array) $target->roles, true)) {
+                    return new WP_REST_Response(['message' => 'Cannot suspend self or another administrator.'], 400);
+                }
+                $prev_role = !empty($target->roles[0]) ? $target->roles[0] : 'subscriber';
+                update_user_meta($target_id, 'cwm_previous_role', $prev_role);
+                $target->set_role('subscriber');
+                update_user_meta($target_id, 'cwm_user_status', 'suspended');
+                $ver = max(1, (int) get_user_meta($target_id, 'shiva_cms_token_version', true));
+                update_user_meta($target_id, 'shiva_cms_token_version', $ver + 1);
+                if (class_exists('WP_Session_Tokens')) {
+                    WP_Session_Tokens::get_instance($target_id)->destroy_all();
+                }
+                self::append_audit($admin->ID, 'cwm_suspend_user', 'user', (string) $target_id, 'Suspended user account');
+                break;
+
+            case 'unsuspend_user':
+                $prev = (string) get_user_meta($target_id, 'cwm_previous_role', true);
+                $target->set_role($prev ?: 'subscriber');
+                delete_user_meta($target_id, 'cwm_user_status');
+                delete_user_meta($target_id, 'cwm_account_status');
+                delete_user_meta($target_id, 'cwm_suspended');
+                delete_user_meta($target_id, 'cwm_previous_role');
+                self::append_audit($admin->ID, 'cwm_unsuspend_user', 'user', (string) $target_id, 'Unsuspended user account');
+                break;
+
+            default:
+                return new WP_REST_Response(['message' => 'Unsupported CWM action.'], 400);
+        }
+
+        $refreshed = get_userdata($target_id);
+        $role_meta = $refreshed ? self::raw_role_meta($refreshed) : ['wpRoleRaw' => 'subscriber', 'wpRoleLabel' => 'Subscriber'];
+        return new WP_REST_Response([
+            'updated'         => true,
+            'id'              => $target_id,
+            'role'            => $refreshed ? self::resolved_role($refreshed) : 'subscriber',
+            'wpRoleRaw'       => $role_meta['wpRoleRaw'],
+            'wpRoleLabel'     => $role_meta['wpRoleLabel'],
+            'cwmWriterStatus' => (string) get_user_meta($target_id, 'cwm_writer_status', true) ?: 'none',
+            'cwmUserStatus'   => ($refreshed && self::is_suspended($target_id)) ? 'suspended' : 'active',
+        ], 200);
+    }
+
+    public static function validate_upload_security(array $file): array {
+        $allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+        $finfo = function_exists('finfo_open') ? finfo_open(FILEINFO_MIME_TYPE) : false;
+        $detected = ($finfo && !empty($file['tmp_name'])) ? finfo_file($finfo, $file['tmp_name']) : ($file['type'] ?? '');
+        if ($finfo) {
+            finfo_close($finfo);
+        }
+
+        if (!in_array($detected, $allowed, true)) {
+            $file['error'] = 'Blocked unsafe upload: only JPEG, PNG, WebP, or GIF files are permitted.';
+            return $file;
+        }
+        if ((int) ($file['size'] ?? 0) > 5 * 1024 * 1024) {
+            $file['error'] = 'File exceeds 5 MB security limit.';
+        }
+        return $file;
+    }
+
+    private static function append_audit(int $actor_id, string $action, string $target_type, string $target_id, string $summary): void {
+        $actor = get_userdata($actor_id);
+        $logs = get_option('shiva_cms_audit_logs', []);
+        if (!is_array($logs)) {
+            $logs = [];
+        }
+        array_unshift($logs, [
+            'actorId'   => $actor_id,
+            'actorRole' => $actor ? self::resolved_role($actor) : 'system',
+            'userId'    => $actor_id,
+            'action'    => $action,
+            'target'    => "{$target_type}:{$target_id}",
+            'summary'   => $summary,
+            'at'        => gmdate('c'),
+        ]);
+        update_option('shiva_cms_audit_logs', array_slice($logs, 0, 200), false);
+    }
+
+    public static function get_audit_logs(): WP_REST_Response {
+        $logs = get_option('shiva_cms_audit_logs', []);
+        return new WP_REST_Response(['logs' => is_array($logs) ? array_slice($logs, 0, 100) : []], 200);
+    }
+
+    private static function dispatch_fcm(string $topic, string $title, string $body, int $post_id, string $deep_link): void {
+        $webhook_url = defined('SHIVA_FCM_WEBHOOK_URL') ? SHIVA_FCM_WEBHOOK_URL : '';
+        $webhook_secret = defined('SHIVA_FCM_WEBHOOK_SECRET') ? SHIVA_FCM_WEBHOOK_SECRET : '';
+        if (!$webhook_url || !$webhook_secret) {
+            return;
+        }
+        wp_remote_post($webhook_url, [
+            'timeout' => 5,
+            'headers' => [
+                'Content-Type'     => 'application/json',
+                'X-Webhook-Secret' => $webhook_secret,
+            ],
+            'body' => wp_json_encode([
+                'topic'    => $topic,
+                'title'    => substr($title, 0, 140),
+                'body'     => substr($body, 0, 280),
+                'postId'   => $post_id,
+                'deepLink' => $deep_link,
+            ]),
+        ]);
+    }
+}
+
+Shiva_Blog_CMS_Connector::init();

@@ -1,0 +1,1525 @@
+<?php
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+/* =========================================================
+   HELPER FUNCTIONS
+========================================================= */
+if (!function_exists('cwm_is_user_online')) {
+    function cwm_is_user_online($user_id) {
+        $sessions = WP_Session_Tokens::get_instance($user_id)->get_all();
+        if (!empty($sessions)) return true;
+        $last_activity = get_user_meta($user_id, 'cwm_last_activity', true);
+        if ($last_activity) {
+            $ts = is_numeric($last_activity) ? $last_activity : strtotime($last_activity);
+            if ((time() - $ts) < 15 * 60) return true;
+        }
+        return false;
+    }
+}
+
+if (!function_exists('cwm_get_last_activity_time')) {
+    function cwm_get_last_activity_time($user_id) {
+        $last = get_user_meta($user_id, 'cwm_last_activity', true);
+        if (!$last) return false;
+        return is_numeric($last) ? $last : strtotime($last);
+    }
+}
+
+if (!function_exists('cwm_get_last_login_time')) {
+    function cwm_get_last_login_time($user_id) {
+        $last = get_user_meta($user_id, 'cwm_last_login', true);
+        if (!$last) return false;
+        return is_numeric($last) ? $last : strtotime($last);
+    }
+}
+
+if (!function_exists('cwm_format_datetime')) {
+    function cwm_format_datetime($timestamp, $format = 'M j, Y g:i A') {
+        if (!$timestamp) return 'N/A';
+        if (!is_numeric($timestamp)) $timestamp = strtotime($timestamp);
+        $tz = new DateTimeZone('Asia/Kathmandu');
+        return wp_date($format, $timestamp, $tz);
+    }
+}
+
+if (!function_exists('cwm_time_ago')) {
+    function cwm_time_ago($timestamp) {
+        if (!$timestamp) return 'Never';
+        if (!is_numeric($timestamp)) $timestamp = strtotime($timestamp);
+        return human_time_diff($timestamp, current_time('timestamp')) . ' ago';
+    }
+}
+
+if (!function_exists('cwm_get_session_count')) {
+    function cwm_get_session_count($user_id) {
+        return count(WP_Session_Tokens::get_instance($user_id)->get_all());
+    }
+}
+
+/* =========================================================
+   DATA QUERIES
+========================================================= */
+$writers = get_users(array(
+    'role__in' => array('author'),
+    'meta_query' => array(
+        'relation' => 'AND',
+        array('key' => 'cwm_writer_status', 'value' => 'approved', 'compare' => '='),
+        array('key' => 'cwm_user_status', 'value' => 'suspended', 'compare' => 'NOT EXISTS')
+    )
+));
+
+$editors = get_users(array(
+    'role__in' => array('editor'),
+    'meta_query' => array(array('key' => 'cwm_user_status', 'value' => 'suspended', 'compare' => 'NOT EXISTS'))
+));
+
+$subscribers = get_users(array(
+    'role__in' => array('subscriber'),
+    'meta_query' => array(array('key' => 'cwm_user_status', 'value' => 'suspended', 'compare' => 'NOT EXISTS'))
+));
+
+$suspended_users = get_users(array(
+    'meta_query' => array(array('key' => 'cwm_user_status', 'value' => 'suspended', 'compare' => '='))
+));
+
+$pending_apps = (int) count(get_users(array(
+    'meta_key' => 'cwm_writer_status',
+    'meta_value' => 'pending'
+)));
+
+// Online count
+global $wpdb;
+$online_threshold = time() - 600;
+$online_users_count = (int) $wpdb->get_var($wpdb->prepare(
+    "SELECT COUNT(DISTINCT user_id) FROM {$wpdb->usermeta} 
+     WHERE meta_key='cwm_last_activity' AND CAST(meta_value AS UNSIGNED) >= %d",
+    $online_threshold
+));
+
+// Total posts
+$total_posts = (int) $wpdb->get_var(
+    "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type='post' AND post_status='publish'"
+);
+
+// Total paid
+$cwm_table = $wpdb->prefix . 'writer_payments';
+$total_paid = (float) $wpdb->get_var("SELECT COALESCE(SUM(amount),0) FROM $cwm_table WHERE status='paid'");
+
+/* =========================================================
+   ALL USERS QUERY
+========================================================= */
+$paged = isset($_GET['paged']) ? max(1, intval($_GET['paged'])) : 1;
+$per_page = 15;
+$search = isset($_GET['cwm_search']) ? sanitize_text_field($_GET['cwm_search']) : '';
+$role_filter = isset($_GET['cwm_role']) ? sanitize_text_field($_GET['cwm_role']) : '';
+$writer_status_filter = isset($_GET['cwm_writer_status']) ? sanitize_text_field($_GET['cwm_writer_status']) : '';
+$login_status_filter = isset($_GET['cwm_login_status']) ? sanitize_text_field($_GET['cwm_login_status']) : '';
+
+$all_users_args = array(
+    'role__in' => array('subscriber', 'author', 'editor', 'contributor'),
+    'exclude' => array(1),
+    'number' => $per_page,
+    'paged' => $paged,
+    'meta_query' => array(array('key' => 'cwm_user_status', 'value' => 'suspended', 'compare' => 'NOT EXISTS'))
+);
+
+if ($search) {
+    $all_users_args['search'] = '*' . esc_attr($search) . '*';
+    $all_users_args['search_columns'] = array('user_login', 'user_email', 'display_name');
+}
+if ($role_filter && $role_filter !== 'all') $all_users_args['role'] = $role_filter;
+if ($writer_status_filter && $writer_status_filter !== 'all') {
+    $all_users_args['meta_query'][] = array('key' => 'cwm_writer_status', 'value' => $writer_status_filter, 'compare' => '=');
+}
+
+$all_users_query = new WP_User_Query($all_users_args);
+$all_users = $all_users_query->get_results();
+$total_users = $all_users_query->get_total();
+$total_pages = ceil($total_users / $per_page);
+
+if ($login_status_filter === 'online') {
+    $all_users = array_filter($all_users, function($u) { return cwm_is_user_online($u->ID); });
+    $total_users = count($all_users);
+    $total_pages = ceil($total_users / $per_page);
+} elseif ($login_status_filter === 'offline') {
+    $all_users = array_filter($all_users, function($u) { return !cwm_is_user_online($u->ID); });
+    $total_users = count($all_users);
+    $total_pages = ceil($total_users / $per_page);
+}
+
+// Active tab
+$active_tab = isset($_GET['tab']) ? sanitize_text_field($_GET['tab']) : 'stats';
+if (!in_array($active_tab, array('stats','writers','editors','suspended','all'))) $active_tab = 'stats';
+
+// Active filters
+$active_filters = array();
+if ($search) $active_filters[] = array('label' => '🔍 "' . $search . '"', 'key' => 'cwm_search');
+if ($role_filter && $role_filter !== 'all') $active_filters[] = array('label' => '👤 ' . ucfirst($role_filter), 'key' => 'cwm_role');
+if ($writer_status_filter && $writer_status_filter !== 'all') $active_filters[] = array('label' => '📝 ' . ucfirst($writer_status_filter), 'key' => 'cwm_writer_status');
+if ($login_status_filter && $login_status_filter !== 'all') $active_filters[] = array('label' => '🟢 ' . ucfirst($login_status_filter), 'key' => 'cwm_login_status');
+
+$filter_url = function($overrides = array()) use ($active_tab) {
+    $base = array(
+        'page' => 'writer-management',
+        'tab' => $active_tab,
+        'cwm_search' => $_GET['cwm_search'] ?? '',
+        'cwm_role' => $_GET['cwm_role'] ?? '',
+        'cwm_writer_status' => $_GET['cwm_writer_status'] ?? '',
+        'cwm_login_status' => $_GET['cwm_login_status'] ?? '',
+        'paged' => $_GET['paged'] ?? 1,
+    );
+    $merged = array_merge($base, $overrides);
+    $merged = array_filter($merged, function($v) { return $v !== '' && $v !== null; });
+    return admin_url('admin.php?' . http_build_query($merged));
+};
+?>
+
+<div class="wrap cwm-management-wrap">
+
+    <!-- HEADER -->
+    <div class="cwm-page-header">
+        <div>
+            <h1><span class="header-icon">👥</span> Manage Writers & Users</h1>
+            <p class="header-subtitle">Total <?php echo count($writers) + count($editors) + count($subscribers); ?> active users · <?php echo $online_users_count; ?> online</p>
+        </div>
+        <div class="cwm-header-actions">
+            <button type="button" class="cwm-btn cwm-btn-outline" id="cwm-refresh-activity">
+                🔄 Refresh Activity
+            </button>
+            <button type="button" class="cwm-btn cwm-btn-outline" id="cwm-export-all">
+                📥 Export All
+            </button>
+        </div>
+    </div>
+
+    <!-- STATS CARDS -->
+    <div class="cwm-stats-grid">
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'all'))); ?>" class="cwm-stat-card stat-total">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#3498db,#2980b9);">👥</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo count($writers) + count($editors) + count($subscribers); ?></div>
+                <div class="stat-label">Total Users</div>
+            </div>
+        </a>
+
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'writers'))); ?>" class="cwm-stat-card stat-writers">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#27ae60,#1e8449);">✍️</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo count($writers); ?></div>
+                <div class="stat-label">Writers</div>
+            </div>
+        </a>
+
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'editors'))); ?>" class="cwm-stat-card stat-editors">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#e74c3c,#c0392b);">📝</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo count($editors); ?></div>
+                <div class="stat-label">Editors</div>
+            </div>
+        </a>
+
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'all', 'cwm_role' => 'subscriber'))); ?>" class="cwm-stat-card stat-subscribers">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#7f8c8d,#5d6d7e);">👤</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo count($subscribers); ?></div>
+                <div class="stat-label">Subscribers</div>
+            </div>
+        </a>
+
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'suspended'))); ?>" class="cwm-stat-card stat-suspended">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#dc3232,#a00);">🚫</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo count($suspended_users); ?></div>
+                <div class="stat-label">Suspended</div>
+            </div>
+        </a>
+
+        <div class="cwm-stat-card stat-online">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#00a0d2,#0073aa);">🟢</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo (int) $online_users_count; ?></div>
+                <div class="stat-label">Online Now</div>
+            </div>
+        </div>
+
+        <a href="<?php echo esc_url(admin_url('admin.php?page=writer-applications')); ?>" class="cwm-stat-card stat-pending">
+            <div class="stat-icon-wrap" style="background: linear-gradient(135deg,#f39c12,#e67e22);">⏳</div>
+            <div class="stat-body">
+                <div class="stat-number"><?php echo (int) $pending_apps; ?></div>
+                <div class="stat-label">Pending Apps</div>
+            </div>
+        </a>
+    </div>
+
+    <!-- TABS -->
+    <div class="cwm-tabs">
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'stats', 'paged' => 1))); ?>"
+           class="cwm-tab <?php echo $active_tab==='stats'?'active':''; ?>">
+            📊 Overview
+        </a>
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'writers', 'paged' => 1))); ?>"
+           class="cwm-tab <?php echo $active_tab==='writers'?'active':''; ?>">
+            ✍️ Writers <span class="tab-count"><?php echo count($writers); ?></span>
+        </a>
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'editors', 'paged' => 1))); ?>"
+           class="cwm-tab <?php echo $active_tab==='editors'?'active':''; ?>">
+            📝 Editors <span class="tab-count"><?php echo count($editors); ?></span>
+        </a>
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'suspended', 'paged' => 1))); ?>"
+           class="cwm-tab <?php echo $active_tab==='suspended'?'active':''; ?>">
+            🚫 Suspended <span class="tab-count danger"><?php echo count($suspended_users); ?></span>
+        </a>
+        <a href="<?php echo esc_url($filter_url(array('tab' => 'all', 'paged' => 1))); ?>"
+           class="cwm-tab <?php echo $active_tab==='all'?'active':''; ?>">
+            👥 All Users <span class="tab-count"><?php echo $total_users; ?></span>
+        </a>
+    </div>
+
+    <!-- ============ TAB: OVERVIEW ============ -->
+    <?php if ($active_tab === 'stats'): ?>
+        <div class="cwm-tab-panel active">
+            <div class="cwm-overview-grid">
+                <div class="cwm-overview-card">
+                    <h3>⚡ Quick Actions</h3>
+                    <div class="cwm-quick-links">
+                        <a href="<?php echo esc_url(admin_url('admin.php?page=writer-applications')); ?>" class="cwm-quick-link">
+                            <span class="ql-icon">📝</span>
+                            <span class="ql-text">Review Applications <span class="ql-badge"><?php echo $pending_apps; ?></span></span>
+                        </a>
+                        <a href="<?php echo esc_url(admin_url('admin.php?page=writer-payments')); ?>" class="cwm-quick-link">
+                            <span class="ql-icon">💰</span>
+                            <span class="ql-text">Manage Payments</span>
+                        </a>
+                        <a href="<?php echo esc_url(admin_url('users.php')); ?>" class="cwm-quick-link">
+                            <span class="ql-icon">🔧</span>
+                            <span class="ql-text">WP Users</span>
+                        </a>
+                        <a href="<?php echo esc_url(admin_url('admin.php?page=writer-settings')); ?>" class="cwm-quick-link">
+                            <span class="ql-icon">⚙️</span>
+                            <span class="ql-text">Settings</span>
+                        </a>
+                    </div>
+                </div>
+
+                <div class="cwm-overview-card">
+                    <h3>📊 At a Glance</h3>
+                    <div class="cwm-glance-list">
+                        <div class="cwm-glance-item">
+                            <span>Published Posts</span>
+                            <strong><?php echo number_format($total_posts); ?></strong>
+                        </div>
+                        <div class="cwm-glance-item">
+                            <span>Total Paid</span>
+                            <strong style="color: #27ae60;">Rs. <?php echo number_format($total_paid, 0); ?></strong>
+                        </div>
+                        <div class="cwm-glance-item">
+                            <span>Active Sessions</span>
+                            <strong><?php echo (int) $online_users_count; ?></strong>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="cwm-section">
+                <h2>🕐 Recent Users</h2>
+                <?php
+                $recent = get_users(array('number' => 8, 'orderby' => 'registered', 'order' => 'DESC', 'exclude' => array(1)));
+                if (empty($recent)): ?>
+                    <p class="cwm-muted">No users yet.</p>
+                <?php else: ?>
+                    <div class="cwm-recent-users">
+                        <?php foreach ($recent as $u):
+                            $role = !empty($u->roles) ? $u->roles[0] : 'subscriber';
+                            $online = cwm_is_user_online($u->ID);
+                        ?>
+                            <div class="cwm-recent-user">
+                                <div class="cwu-avatar">
+                                    <?php echo get_avatar($u->ID, 40); ?>
+                                    <?php if ($online): ?><span class="cwu-status-online"></span><?php endif; ?>
+                                </div>
+                                <div class="cwu-info">
+                                    <div class="cwu-name"><?php echo esc_html($u->display_name); ?></div>
+                                    <div class="cwu-meta">
+                                        <span class="role-badge <?php echo esc_attr($role); ?>"><?php echo ucfirst($role); ?></span>
+                                        <span class="cwu-time"><?php echo cwm_time_ago(strtotime($u->user_registered . ' UTC')); ?></span>
+                                    </div>
+                                </div>
+                                <button type="button" class="cwu-view cwm-view-user" data-user-id="<?php echo (int) $u->ID; ?>" title="View details">👁️</button>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+    <?php endif; ?>
+
+    <!-- ============ TAB: WRITERS ============ -->
+    <?php if ($active_tab === 'writers'): ?>
+        <div class="cwm-tab-panel active">
+            <div class="cwm-section">
+                <div class="section-header-row">
+                    <h2>✍️ Approved Writers (<?php echo count($writers); ?>)</h2>
+                    <button type="button" class="cwm-btn cwm-btn-outline cwm-export" data-type="writers">
+                        📥 Export
+                    </button>
+                </div>
+
+                <?php if (empty($writers)): ?>
+                    <div class="cwm-empty-state">
+                        <div class="empty-icon">✍️</div>
+                        <h3>No Approved Writers</h3>
+                        <p>No writers have been approved yet.</p>
+                    </div>
+                <?php else: ?>
+                    <div class="cwm-table-toolbar">
+                        <label class="cwm-checkbox-wrap">
+                            <input type="checkbox" class="cwm-select-all-writers">
+                            <span>Select All</span>
+                        </label>
+                        <div class="cwm-bulk-actions" style="display:none;">
+                            <span><strong class="cwm-selected-count">0</strong> selected</span>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-bulk-make-editor">📝 Make Editor</button>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-btn-danger cwm-bulk-suspend">🚫 Suspend</button>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-bulk-email">📧 Email</button>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-bulk-clear">✖ Clear</button>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="cwm-table">
+                            <thead>
+                                <tr>
+                                    <th width="30"><input type="checkbox" class="cwm-select-all-writers-top"></th>
+                                    <th>Writer</th>
+                                    <th>Posts</th>
+                                    <th>Earnings</th>
+                                    <th>Approved</th>
+                                    <th>Login Status</th>
+                                    <th width="100">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($writers as $writer):
+                                    $online = cwm_is_user_online($writer->ID);
+                                    $last_act = cwm_get_last_activity_time($writer->ID);
+                                    $last_login = cwm_get_last_login_time($writer->ID);
+                                    $session_count = cwm_get_session_count($writer->ID);
+                                    $approved = get_user_meta($writer->ID, 'cwm_approval_date', true);
+                                    $posts_count = count_user_posts($writer->ID);
+                                    $earnings = (float) $wpdb->get_var($wpdb->prepare(
+                                        "SELECT COALESCE(SUM(amount),0) FROM $cwm_table WHERE writer_id=%d AND status='paid'",
+                                        $writer->ID
+                                    ));
+                                    $pending = (float) $wpdb->get_var($wpdb->prepare(
+                                        "SELECT COALESCE(SUM(amount),0) FROM $cwm_table WHERE writer_id=%d AND status='pending'",
+                                        $writer->ID
+                                    ));
+                                ?>
+                                    <tr data-user-id="<?php echo (int) $writer->ID; ?>">
+                                        <td><input type="checkbox" class="cwm-row-check" value="<?php echo (int) $writer->ID; ?>"></td>
+                                        <td data-label="Writer">
+                                            <div class="cwm-user-cell">
+                                                <div class="cwm-user-avatar">
+                                                    <?php echo get_avatar($writer->ID, 36); ?>
+                                                    <?php if ($online): ?><span class="cwm-online-dot"></span><?php endif; ?>
+                                                </div>
+                                                <div class="cwm-user-info">
+                                                    <strong><?php echo esc_html($writer->display_name); ?></strong>
+                                                    <span class="cwm-user-email">
+                                                        <?php echo esc_html($writer->user_email); ?>
+                                                        <button type="button" class="cwm-copy-btn" data-copy="<?php echo esc_attr($writer->user_email); ?>" title="Copy email">📋</button>
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        </td>
+                                        <td data-label="Posts"><span class="cwm-count-badge"><?php echo (int) $posts_count; ?></span></td>
+                                        <td data-label="Earnings">
+                                            <div class="cwm-earnings-cell">
+                                                <span style="color: #27ae60; font-weight: 700;">Rs. <?php echo number_format($earnings, 0); ?></span>
+                                                <?php if ($pending > 0): ?>
+                                                    <small style="color: #f39c12; display: block;">+Rs. <?php echo number_format($pending, 0); ?> pending</small>
+                                                <?php endif; ?>
+                                            </div>
+                                        </td>
+                                        <td data-label="Approved">
+                                            <div class="cwm-date-cell">
+                                                <strong><?php echo cwm_format_datetime($approved, 'M j, Y'); ?></strong>
+                                                <small><?php echo cwm_time_ago($approved); ?></small>
+                                            </div>
+                                        </td>
+                                        <td data-label="Login Status">
+                                            <div class="cwm-status-cell">
+                                                <?php if ($online): ?>
+                                                    <span class="cwm-status cwm-status-online">🟢 Online</span>
+                                                    <?php if ($session_count > 0): ?>
+                                                        <small><?php echo (int) $session_count; ?> session(s)</small>
+                                                    <?php endif; ?>
+                                                    <small>Active: <?php echo cwm_time_ago($last_act); ?></small>
+                                                <?php else: ?>
+                                                    <span class="cwm-status cwm-status-offline">⚫ Offline</span>
+                                                    <small>Last seen: <?php echo cwm_time_ago($last_act); ?></small>
+                                                <?php endif; ?>
+                                                <small>Login: <?php echo cwm_format_datetime($last_login, 'M j, g:i A'); ?></small>
+                                            </div>
+                                        </td>
+                                        <td data-label="Actions">
+                                            <div class="cwm-action-menu">
+                                                <button type="button" class="cwm-menu-toggle" data-user-id="<?php echo (int) $writer->ID; ?>">⋯</button>
+                                                <div class="cwm-menu-dropdown" data-user-id="<?php echo (int) $writer->ID; ?>">
+                                                    <button type="button" class="cwm-menu-item cwm-view-user" data-user-id="<?php echo (int) $writer->ID; ?>">👁️ View Details</button>
+                                                    <button type="button" class="cwm-menu-item cwm-make-editor" data-user-id="<?php echo (int) $writer->ID; ?>" data-user-name="<?php echo esc_attr($writer->display_name); ?>">📝 Make Editor</button>
+                                                    <button type="button" class="cwm-menu-item cwm-remove-writer" data-user-id="<?php echo (int) $writer->ID; ?>" data-user-name="<?php echo esc_attr($writer->display_name); ?>">✖ Remove Writer</button>
+                                                    <div class="cwm-menu-divider"></div>
+                                                    <button type="button" class="cwm-menu-item cwm-force-logout" data-user-id="<?php echo (int) $writer->ID; ?>" data-user-name="<?php echo esc_attr($writer->display_name); ?>">🚪 Force Logout</button>
+                                                    <button type="button" class="cwm-menu-item cwm-menu-danger cwm-suspend-user" data-user-id="<?php echo (int) $writer->ID; ?>" data-user-name="<?php echo esc_attr($writer->display_name); ?>">🚫 Suspend</button>
+                                                    <a href="<?php echo esc_url(get_edit_user_link($writer->ID)); ?>" target="_blank" class="cwm-menu-item">✏️ Edit Profile</a>
+                                                </div>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+    <?php endif; ?>
+
+    <!-- ============ TAB: EDITORS ============ -->
+    <?php if ($active_tab === 'editors'): ?>
+        <div class="cwm-tab-panel active">
+            <div class="cwm-section">
+                <div class="section-header-row">
+                    <h2>📝 Editors (<?php echo count($editors); ?>)</h2>
+                    <button type="button" class="cwm-btn cwm-btn-outline cwm-export" data-type="editors">
+                        📥 Export
+                    </button>
+                </div>
+
+                <?php if (empty($editors)): ?>
+                    <div class="cwm-empty-state">
+                        <div class="empty-icon">📝</div>
+                        <h3>No Editors</h3>
+                        <p>No editors have been assigned yet.</p>
+                    </div>
+                <?php else: ?>
+                    <div class="table-responsive">
+                        <table class="cwm-table">
+                            <thead>
+                                <tr>
+                                    <th>Editor</th>
+                                    <th>Role</th>
+                                    <th>Posts Edited</th>
+                                    <th>Promoted</th>
+                                    <th>Login Status</th>
+                                    <th width="100">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($editors as $editor):
+                                    $online = cwm_is_user_online($editor->ID);
+                                    $last_act = cwm_get_last_activity_time($editor->ID);
+                                    $last_login = cwm_get_last_login_time($editor->ID);
+                                    $promoted = get_user_meta($editor->ID, 'cwm_promoted_to_editor', true);
+                                ?>
+                                    <tr data-user-id="<?php echo (int) $editor->ID; ?>">
+                                        <td data-label="Editor">
+                                            <div class="cwm-user-cell">
+                                                <div class="cwm-user-avatar">
+                                                    <?php echo get_avatar($editor->ID, 36); ?>
+                                                    <?php if ($online): ?><span class="cwm-online-dot"></span><?php endif; ?>
+                                                </div>
+                                                <div class="cwm-user-info">
+                                                    <strong><?php echo esc_html($editor->display_name); ?></strong>
+                                                    <span class="cwm-user-email"><?php echo esc_html($editor->user_email); ?></span>
+                                                </div>
+                                            </div>
+                                        </td>
+                                        <td data-label="Role"><span class="role-badge editor">Editor</span></td>
+                                        <td data-label="Posts Edited"><span class="cwm-count-badge"><?php echo count_user_posts($editor->ID); ?></span></td>
+                                        <td data-label="Promoted">
+                                            <div class="cwm-date-cell">
+                                                <strong><?php echo cwm_format_datetime($promoted, 'M j, Y'); ?></strong>
+                                                <small><?php echo cwm_time_ago($promoted); ?></small>
+                                            </div>
+                                        </td>
+                                        <td data-label="Login Status">
+                                            <div class="cwm-status-cell">
+                                                <?php if ($online): ?>
+                                                    <span class="cwm-status cwm-status-online">🟢 Online</span>
+                                                    <small>Active: <?php echo cwm_time_ago($last_act); ?></small>
+                                                <?php else: ?>
+                                                    <span class="cwm-status cwm-status-offline">⚫ Offline</span>
+                                                    <small>Last seen: <?php echo cwm_time_ago($last_act); ?></small>
+                                                <?php endif; ?>
+                                            </div>
+                                        </td>
+                                        <td data-label="Actions">
+                                            <div class="cwm-action-menu">
+                                                <button type="button" class="cwm-menu-toggle">⋯</button>
+                                                <div class="cwm-menu-dropdown">
+                                                    <button type="button" class="cwm-menu-item cwm-view-user" data-user-id="<?php echo (int) $editor->ID; ?>">👁️ View Details</button>
+                                                    <button type="button" class="cwm-menu-item cwm-make-writer" data-user-id="<?php echo (int) $editor->ID; ?>" data-user-name="<?php echo esc_attr($editor->display_name); ?>">✍️ Make Writer</button>
+                                                    <button type="button" class="cwm-menu-item cwm-remove-editor" data-user-id="<?php echo (int) $editor->ID; ?>" data-user-name="<?php echo esc_attr($editor->display_name); ?>">✖ Remove Editor</button>
+                                                    <div class="cwm-menu-divider"></div>
+                                                    <button type="button" class="cwm-menu-item cwm-force-logout" data-user-id="<?php echo (int) $editor->ID; ?>">🚪 Force Logout</button>
+                                                    <button type="button" class="cwm-menu-item cwm-menu-danger cwm-suspend-user" data-user-id="<?php echo (int) $editor->ID; ?>">🚫 Suspend</button>
+                                                    <a href="<?php echo esc_url(get_edit_user_link($editor->ID)); ?>" target="_blank" class="cwm-menu-item">✏️ Edit Profile</a>
+                                                </div>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+    <?php endif; ?>
+
+    <!-- ============ TAB: SUSPENDED ============ -->
+    <?php if ($active_tab === 'suspended'): ?>
+        <div class="cwm-tab-panel active">
+            <div class="cwm-section">
+                <div class="section-header-row">
+                    <h2>🚫 Suspended Users (<?php echo count($suspended_users); ?>)</h2>
+                </div>
+
+                <?php if (empty($suspended_users)): ?>
+                    <div class="cwm-empty-state">
+                        <div class="empty-icon">✅</div>
+                        <h3>No Suspended Users</h3>
+                        <p>Great! No users are currently suspended.</p>
+                    </div>
+                <?php else: ?>
+                    <div class="table-responsive">
+                        <table class="cwm-table">
+                            <thead>
+                                <tr>
+                                    <th>User</th>
+                                    <th>Previous Role</th>
+                                    <th>Suspended</th>
+                                    <th>Login Status</th>
+                                    <th width="100">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($suspended_users as $user):
+                                    $online = cwm_is_user_online($user->ID);
+                                    $last_act = cwm_get_last_activity_time($user->ID);
+                                    $suspended_date = get_user_meta($user->ID, 'cwm_suspended_date', true);
+                                    $prev_role = get_user_meta($user->ID, 'cwm_previous_role', true) ?: 'Subscriber';
+                                ?>
+                                    <tr data-user-id="<?php echo (int) $user->ID; ?>" class="row-suspended">
+                                        <td data-label="User">
+                                            <div class="cwm-user-cell">
+                                                <div class="cwm-user-avatar">
+                                                    <?php echo get_avatar($user->ID, 36); ?>
+                                                    <?php if ($online): ?><span class="cwm-online-dot warning"></span><?php endif; ?>
+                                                </div>
+                                                <div class="cwm-user-info">
+                                                    <strong><?php echo esc_html($user->display_name); ?></strong>
+                                                    <span class="cwm-user-email"><?php echo esc_html($user->user_email); ?></span>
+                                                </div>
+                                            </div>
+                                        </td>
+                                        <td data-label="Previous Role"><span class="role-badge subscriber"><?php echo esc_html(ucfirst($prev_role)); ?></span></td>
+                                        <td data-label="Suspended">
+                                            <div class="cwm-date-cell">
+                                                <strong><?php echo cwm_format_datetime($suspended_date, 'M j, Y'); ?></strong>
+                                                <small><?php echo cwm_time_ago($suspended_date); ?></small>
+                                            </div>
+                                        </td>
+                                        <td data-label="Login Status">
+                                            <?php if ($online): ?>
+                                                <span class="cwm-status cwm-status-warning">⚠️ Online</span>
+                                            <?php else: ?>
+                                                <span class="cwm-status cwm-status-offline">⚫ Offline</span>
+                                                <small>Last seen: <?php echo cwm_time_ago($last_act); ?></small>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td data-label="Actions">
+                                            <div class="cwm-action-menu">
+                                                <button type="button" class="cwm-menu-toggle">⋯</button>
+                                                <div class="cwm-menu-dropdown">
+                                                    <button type="button" class="cwm-menu-item cwm-view-user" data-user-id="<?php echo (int) $user->ID; ?>">👁️ View Details</button>
+                                                    <button type="button" class="cwm-menu-item cwm-unsuspend-user" data-user-id="<?php echo (int) $user->ID; ?>" data-user-name="<?php echo esc_attr($user->display_name); ?>">✅ Unsuspend</button>
+                                                    <button type="button" class="cwm-menu-item cwm-force-logout" data-user-id="<?php echo (int) $user->ID; ?>">🚪 Force Logout</button>
+                                                    <div class="cwm-menu-divider"></div>
+                                                    <button type="button" class="cwm-menu-item cwm-menu-danger cwm-delete-user" data-user-id="<?php echo (int) $user->ID; ?>" data-user-name="<?php echo esc_attr($user->display_name); ?>">🗑️ Delete User</button>
+                                                </div>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+    <?php endif; ?>
+
+    <!-- ============ TAB: ALL USERS ============ -->
+    <?php if ($active_tab === 'all'): ?>
+        <div class="cwm-tab-panel active">
+            <div class="cwm-section">
+
+                <!-- Filters -->
+                <div class="cwm-filter-bar">
+                    <div class="cwm-search-wrap">
+                        <span class="cwm-search-icon">🔍</span>
+                        <input type="text" id="cwm-live-search" placeholder="Search name, email, username... (Press / to focus)"
+                               value="<?php echo esc_attr($search); ?>"
+                               data-current-url="<?php echo esc_url($filter_url()); ?>">
+                        <?php if ($search): ?>
+                            <a href="<?php echo esc_url($filter_url(array('cwm_search' => ''))); ?>" class="cwm-search-clear">×</a>
+                        <?php endif; ?>
+                    </div>
+
+                    <form method="get" class="cwm-filter-form">
+                        <input type="hidden" name="page" value="writer-management">
+                        <input type="hidden" name="tab" value="all">
+                        <input type="hidden" name="cwm_search" value="<?php echo esc_attr($search); ?>">
+                        <select name="cwm_role" class="cwm-filter-select">
+                            <option value="all">All Roles</option>
+                            <option value="subscriber" <?php selected($role_filter, 'subscriber'); ?>>👤 Subscribers</option>
+                            <option value="author" <?php selected($role_filter, 'author'); ?>>✍️ Authors</option>
+                            <option value="editor" <?php selected($role_filter, 'editor'); ?>>📝 Editors</option>
+                            <option value="contributor" <?php selected($role_filter, 'contributor'); ?>>✏️ Contributors</option>
+                        </select>
+                        <select name="cwm_writer_status" class="cwm-filter-select">
+                            <option value="all">All Writer Status</option>
+                            <option value="approved" <?php selected($writer_status_filter, 'approved'); ?>>✅ Approved</option>
+                            <option value="pending" <?php selected($writer_status_filter, 'pending'); ?>>⏳ Pending</option>
+                            <option value="rejected" <?php selected($writer_status_filter, 'rejected'); ?>>❌ Rejected</option>
+                            <option value="removed" <?php selected($writer_status_filter, 'removed'); ?>>🚫 Removed</option>
+                        </select>
+                        <select name="cwm_login_status" class="cwm-filter-select">
+                            <option value="all">All Login Status</option>
+                            <option value="online" <?php selected($login_status_filter, 'online'); ?>>🟢 Online</option>
+                            <option value="offline" <?php selected($login_status_filter, 'offline'); ?>>⚫ Offline</option>
+                        </select>
+                        <button type="submit" class="cwm-btn cwm-btn-primary cwm-btn-sm">Apply</button>
+                        <a href="<?php echo esc_url(admin_url('admin.php?page=writer-management&tab=all')); ?>" class="cwm-btn cwm-btn-outline cwm-btn-sm">Reset</a>
+                    </form>
+                </div>
+
+                <!-- Active filter chips -->
+                <?php if (!empty($active_filters)): ?>
+                    <div class="cwm-active-filters">
+                        <span class="cwm-af-label">Active Filters:</span>
+                        <?php foreach ($active_filters as $f): ?>
+                            <a href="<?php echo esc_url($filter_url(array($f['key'] => ''))); ?>" class="cwm-filter-chip">
+                                <?php echo esc_html($f['label']); ?>
+                                <span class="cwm-chip-x">×</span>
+                            </a>
+                        <?php endforeach; ?>
+                        <a href="<?php echo esc_url(admin_url('admin.php?page=writer-management&tab=all')); ?>" class="cwm-clear-all">Clear All</a>
+                    </div>
+                <?php endif; ?>
+
+                <!-- Results count + Export -->
+                <div class="cwm-results-bar">
+                    <div class="cwm-results-count">
+                        <strong><?php echo (int) $total_users; ?></strong> user(s) found
+                        <?php if ($total_pages > 1): ?>
+                            · Page <?php echo $paged; ?> of <?php echo $total_pages; ?>
+                        <?php endif; ?>
+                    </div>
+                    <button type="button" class="cwm-btn cwm-btn-outline cwm-btn-sm cwm-export" data-type="all">
+                        📥 Export CSV
+                    </button>
+                </div>
+
+                <?php if (empty($all_users)): ?>
+                    <div class="cwm-empty-state">
+                        <div class="empty-icon">🔍</div>
+                        <h3>No Users Found</h3>
+                        <p>No users match your current filters.</p>
+                    </div>
+                <?php else: ?>
+                    <div class="cwm-table-toolbar">
+                        <label class="cwm-checkbox-wrap">
+                            <input type="checkbox" class="cwm-select-all-users">
+                            <span>Select All</span>
+                        </label>
+                        <div class="cwm-bulk-actions" style="display:none;">
+                            <span><strong class="cwm-selected-count">0</strong> selected</span>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-bulk-email">📧 Email</button>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-btn-danger cwm-bulk-suspend">🚫 Suspend</button>
+                            <button type="button" class="cwm-btn cwm-btn-sm cwm-bulk-clear">✖ Clear</button>
+                        </div>
+                    </div>
+
+                    <div class="table-responsive">
+                        <table class="cwm-table">
+                            <thead>
+                                <tr>
+                                    <th width="30"><input type="checkbox" class="cwm-select-all-users-top"></th>
+                                    <th>User</th>
+                                    <th>Role</th>
+                                    <th>Writer Status</th>
+                                    <th>Registered</th>
+                                    <th>Login Status</th>
+                                    <th width="100">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($all_users as $user):
+                                    $role = !empty($user->roles) ? $user->roles[0] : 'subscriber';
+                                    $writer_status = get_user_meta($user->ID, 'cwm_writer_status', true);
+                                    $online = cwm_is_user_online($user->ID);
+                                    $last_act = cwm_get_last_activity_time($user->ID);
+                                    $last_login = cwm_get_last_login_time($user->ID);
+                                    $reg = strtotime($user->user_registered . ' UTC');
+                                ?>
+                                    <tr data-user-id="<?php echo (int) $user->ID; ?>">
+                                        <td><input type="checkbox" class="cwm-row-check" value="<?php echo (int) $user->ID; ?>"></td>
+                                        <td data-label="User">
+                                            <div class="cwm-user-cell">
+                                                <div class="cwm-user-avatar">
+                                                    <?php echo get_avatar($user->ID, 36); ?>
+                                                    <?php if ($online): ?><span class="cwm-online-dot"></span><?php endif; ?>
+                                                </div>
+                                                <div class="cwm-user-info">
+                                                    <strong><?php echo esc_html($user->display_name); ?></strong>
+                                                    <span class="cwm-user-email">
+                                                        <?php echo esc_html($user->user_email); ?>
+                                                        <button type="button" class="cwm-copy-btn" data-copy="<?php echo esc_attr($user->user_email); ?>" title="Copy email">📋</button>
+                                                    </span>
+                                                    <small class="cwm-user-handle">@<?php echo esc_html($user->user_login); ?></small>
+                                                </div>
+                                            </div>
+                                        </td>
+                                        <td data-label="Role">
+                                            <span class="role-badge <?php echo esc_attr($role); ?>"><?php echo ucfirst($role); ?></span>
+                                        </td>
+                                        <td data-label="Writer Status">
+                                            <?php if ($writer_status): ?>
+                                                <span class="cwm-status-badge cwm-status-<?php echo esc_attr($writer_status); ?>"><?php echo ucfirst($writer_status); ?></span>
+                                            <?php else: ?>
+                                                <span class="cwm-status-badge cwm-status-none">Not Applied</span>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td data-label="Registered">
+                                            <div class="cwm-date-cell">
+                                                <strong><?php echo cwm_format_datetime($reg, 'M j, Y'); ?></strong>
+                                                <small><?php echo cwm_time_ago($reg); ?></small>
+                                            </div>
+                                        </td>
+                                        <td data-label="Login Status">
+                                            <div class="cwm-status-cell">
+                                                <?php if ($online): ?>
+                                                    <span class="cwm-status cwm-status-online">🟢 Online</span>
+                                                    <small>Active: <?php echo cwm_time_ago($last_act); ?></small>
+                                                <?php else: ?>
+                                                    <span class="cwm-status cwm-status-offline">⚫ Offline</span>
+                                                    <small>Last seen: <?php echo cwm_time_ago($last_act); ?></small>
+                                                <?php endif; ?>
+                                            </div>
+                                        </td>
+                                        <td data-label="Actions">
+                                            <div class="cwm-action-menu">
+                                                <button type="button" class="cwm-menu-toggle">⋯</button>
+                                                <div class="cwm-menu-dropdown">
+                                                    <button type="button" class="cwm-menu-item cwm-view-user" data-user-id="<?php echo (int) $user->ID; ?>">👁️ View Details</button>
+                                                    <?php if ($role === 'subscriber' && $writer_status !== 'approved'): ?>
+                                                        <button type="button" class="cwm-menu-item cwm-make-writer" data-user-id="<?php echo (int) $user->ID; ?>" data-user-name="<?php echo esc_attr($user->display_name); ?>">✍️ Make Writer</button>
+                                                    <?php endif; ?>
+                                                    <?php if ($role === 'author'): ?>
+                                                        <button type="button" class="cwm-menu-item cwm-make-editor" data-user-id="<?php echo (int) $user->ID; ?>" data-user-name="<?php echo esc_attr($user->display_name); ?>">📝 Make Editor</button>
+                                                        <button type="button" class="cwm-menu-item cwm-remove-writer" data-user-id="<?php echo (int) $user->ID; ?>">✖ Remove Writer</button>
+                                                    <?php endif; ?>
+                                                    <?php if ($role === 'editor'): ?>
+                                                        <button type="button" class="cwm-menu-item cwm-make-writer" data-user-id="<?php echo (int) $user->ID; ?>">✍️ Make Writer</button>
+                                                        <button type="button" class="cwm-menu-item cwm-remove-editor" data-user-id="<?php echo (int) $user->ID; ?>">✖ Remove Editor</button>
+                                                    <?php endif; ?>
+                                                    <div class="cwm-menu-divider"></div>
+                                                    <button type="button" class="cwm-menu-item cwm-force-logout" data-user-id="<?php echo (int) $user->ID; ?>">🚪 Force Logout</button>
+                                                    <button type="button" class="cwm-menu-item cwm-menu-danger cwm-suspend-user" data-user-id="<?php echo (int) $user->ID; ?>" data-user-name="<?php echo esc_attr($user->display_name); ?>">🚫 Suspend</button>
+                                                    <a href="<?php echo esc_url(get_edit_user_link($user->ID)); ?>" target="_blank" class="cwm-menu-item">✏️ Edit Profile</a>
+                                                </div>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <!-- Pagination -->
+                    <?php if ($total_pages > 1): ?>
+                        <div class="cwm-pagination">
+                            <?php
+                            $page_links = paginate_links(array(
+                                'base' => add_query_arg('paged', '%#%'),
+                                'format' => '',
+                                'prev_text' => '‹ Prev',
+                                'next_text' => 'Next ›',
+                                'total' => $total_pages,
+                                'current' => $paged,
+                                'add_args' => array_filter(array(
+                                    'cwm_search' => $search,
+                                    'cwm_role' => $role_filter,
+                                    'cwm_writer_status' => $writer_status_filter,
+                                    'cwm_login_status' => $login_status_filter
+                                ))
+                            ));
+                            echo $page_links;
+                            ?>
+                        </div>
+                    <?php endif; ?>
+                <?php endif; ?>
+            </div>
+        </div>
+    <?php endif; ?>
+</div>
+
+<!-- USER DETAIL MODAL -->
+<div id="cwmUserModal" class="cwm-modal">
+    <div class="cwm-modal-content">
+        <div class="cwm-modal-header">
+            <h3>👤 User Details</h3>
+            <button type="button" class="cwm-modal-close">×</button>
+        </div>
+        <div class="cwm-modal-body" id="cwm-user-modal-body">
+            <div class="cwm-loading"><div class="cwm-spinner"></div></div>
+        </div>
+    </div>
+</div>
+
+<!-- CONFIRM MODAL -->
+<div id="cwmConfirmModal" class="cwm-modal">
+    <div class="cwm-modal-content cwm-modal-sm">
+        <div class="cwm-modal-header">
+            <h3 id="cwm-confirm-title">Confirm Action</h3>
+            <button type="button" class="cwm-modal-close">×</button>
+        </div>
+        <div class="cwm-modal-body">
+            <p id="cwm-confirm-message">Are you sure?</p>
+        </div>
+        <div class="cwm-modal-footer">
+            <button type="button" class="cwm-btn cwm-btn-outline cwm-modal-close">Cancel</button>
+            <button type="button" class="cwm-btn cwm-btn-danger" id="cwm-confirm-yes">Confirm</button>
+        </div>
+    </div>
+</div>
+
+<style>
+/* ============================================================
+   BASE
+============================================================ */
+.cwm-management-wrap { padding: 20px; background: #f5f7fa; min-height: calc(100vh - 32px); }
+.cwm-page-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; flex-wrap: wrap; gap: 15px; }
+.cwm-page-header h1 { display: flex; align-items: center; gap: 12px; margin: 0 0 6px; font-size: 26px; color: #2c3e50; }
+.header-icon { font-size: 28px; }
+.header-subtitle { color: #7f8c8d; margin: 0; font-size: 13px; }
+.cwm-header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Buttons */
+.cwm-btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; border: 2px solid transparent; text-decoration: none; transition: all .15s; font-family: inherit; line-height: 1; }
+.cwm-btn-sm { padding: 7px 12px; font-size: 12px; }
+.cwm-btn-primary { background: linear-gradient(135deg,#dd9933,#c8882a); color: #fff; border-color: #dd9933; box-shadow: 0 3px 8px rgba(221,153,51,0.3); }
+.cwm-btn-primary:hover { transform: translateY(-1px); box-shadow: 0 5px 14px rgba(221,153,51,0.4); color: #fff; }
+.cwm-btn-outline { background: #fff; color: #6b7280; border-color: #e0e6ed; }
+.cwm-btn-outline:hover { border-color: #dd9933; color: #dd9933; }
+.cwm-btn-danger { background: #dc3232; color: #fff; border-color: #dc3232; }
+.cwm-btn-danger:hover { background: #a00; border-color: #a00; color: #fff; }
+
+/* Stats Grid */
+.cwm-stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 22px; }
+.cwm-stat-card { background: #fff; border-radius: 12px; padding: 16px; display: flex; align-items: center; gap: 12px; text-decoration: none; color: inherit; box-shadow: 0 2px 8px rgba(0,0,0,0.05); transition: all .15s; border: 1px solid transparent; }
+.cwm-stat-card:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(0,0,0,0.10); border-color: #dd9933; color: inherit; }
+.stat-icon-wrap { width: 48px; height: 48px; border-radius: 12px; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 22px; flex-shrink: 0; }
+.stat-body { flex: 1; min-width: 0; }
+.stat-number { font-size: 22px; font-weight: 700; color: #2c3e50; line-height: 1.1; }
+.stat-label { font-size: 11px; color: #7f8c8d; text-transform: uppercase; letter-spacing: 0.4px; font-weight: 700; margin-top: 2px; }
+
+/* Tabs */
+.cwm-tabs { display: flex; gap: 4px; background: #fff; border-radius: 12px 12px 0 0; padding: 8px 8px 0; border-bottom: 2px solid #e0e6ed; overflow-x: auto; margin-bottom: 0; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }
+.cwm-tab { display: flex; align-items: center; gap: 7px; padding: 12px 20px; color: #7f8c8d; text-decoration: none; font-weight: 600; font-size: 14px; border-bottom: 3px solid transparent; margin-bottom: -2px; white-space: nowrap; transition: all .15s; border-radius: 8px 8px 0 0; }
+.cwm-tab:hover { color: #dd9933; background: #fff8ec; }
+.cwm-tab.active { color: #dd9933; border-bottom-color: #dd9933; background: #fff8ec; }
+.tab-count { display: inline-block; padding: 1px 8px; background: rgba(0,0,0,0.08); border-radius: 10px; font-size: 11px; font-weight: 700; }
+.tab-count.danger { background: #ffeaea; color: #dc3232; }
+.cwm-tab.active .tab-count { background: #dd9933; color: #fff; }
+
+/* Sections */
+.cwm-section { background: #fff; border-radius: 0 0 12px 12px; padding: 24px 26px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); margin-bottom: 22px; }
+.cwm-section h2 { margin: 0 0 16px; font-size: 17px; color: #2c3e50; }
+.section-header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 10px; }
+
+/* Overview */
+.cwm-overview-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 22px; }
+@media (max-width: 900px) { .cwm-overview-grid { grid-template-columns: 1fr; } }
+.cwm-overview-card { background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
+.cwm-overview-card h3 { margin: 0 0 14px; font-size: 14px; color: #2c3e50; text-transform: uppercase; letter-spacing: 0.4px; padding-bottom: 10px; border-bottom: 1px solid #f0f2f5; }
+.cwm-quick-links { display: flex; flex-direction: column; gap: 6px; }
+.cwm-quick-link { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: #f8f9fa; border-radius: 8px; text-decoration: none; color: #2c3e50; font-size: 13px; font-weight: 600; transition: all .15s; }
+.cwm-quick-link:hover { background: #fff8ec; color: #dd9933; transform: translateX(3px); }
+.ql-icon { font-size: 16px; }
+.ql-badge { display: inline-block; padding: 1px 8px; background: #f39c12; color: #fff; border-radius: 10px; font-size: 11px; font-weight: 700; margin-left: 6px; }
+.cwm-glance-list { display: flex; flex-direction: column; }
+.cwm-glance-item { display: flex; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid #f0f2f5; font-size: 14px; }
+.cwm-glance-item:last-child { border-bottom: none; }
+.cwm-glance-item span { color: #7f8c8d; }
+.cwm-glance-item strong { color: #2c3e50; }
+
+/* Recent Users */
+.cwm-recent-users { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.cwm-recent-user { display: flex; align-items: center; gap: 12px; padding: 12px; background: #fafbfc; border-radius: 10px; border: 1px solid #e8ecf1; }
+.cwu-avatar { position: relative; flex-shrink: 0; }
+.cwu-avatar img { border-radius: 50%; }
+.cwu-status-online { position: absolute; right: 0; bottom: 0; width: 12px; height: 12px; background: #27ae60; border: 2px solid #fff; border-radius: 50%; }
+.cwu-info { flex: 1; min-width: 0; }
+.cwu-name { font-weight: 700; color: #2c3e50; font-size: 13px; }
+.cwu-meta { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-size: 11px; }
+.cwu-time { color: #95a5a6; }
+.cwu-view { background: none; border: 1px solid #e0e6ed; border-radius: 6px; padding: 6px 8px; cursor: pointer; font-size: 14px; transition: all .15s; }
+.cwu-view:hover { border-color: #dd9933; background: #fff8ec; }
+
+/* Tables */
+.table-responsive { overflow-x: auto; }
+.cwm-table { width: 100%; border-collapse: collapse; }
+.cwm-table thead th { background: #f8f9fa; padding: 12px 10px; text-align: left; font-weight: 700; color: #2c3e50; border-bottom: 2px solid #e0e6ed; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; white-space: nowrap; }
+.cwm-table tbody tr { border-bottom: 1px solid #f0f2f5; transition: background .15s; }
+.cwm-table tbody tr:hover { background: #fafbfc; }
+.cwm-table tbody tr.row-suspended { background: #fffafa; }
+.cwm-table tbody td { padding: 12px 10px; vertical-align: middle; font-size: 13px; }
+
+/* User cell */
+.cwm-user-cell { display: flex; align-items: center; gap: 10px; }
+.cwm-user-avatar { position: relative; flex-shrink: 0; }
+.cwm-user-avatar img { border-radius: 50%; }
+.cwm-online-dot { position: absolute; right: -2px; bottom: -2px; width: 12px; height: 12px; background: #27ae60; border: 2px solid #fff; border-radius: 50%; }
+.cwm-online-dot.warning { background: #f39c12; }
+.cwm-user-info { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.cwm-user-info strong { color: #2c3e50; font-size: 13px; }
+.cwm-user-email { font-size: 11px; color: #7f8c8d; display: flex; align-items: center; gap: 4px; }
+.cwm-user-handle { font-size: 10px; color: #95a5a6; font-family: ui-monospace, monospace; }
+.cwm-copy-btn { background: none; border: 0; cursor: pointer; padding: 0 4px; font-size: 11px; opacity: 0.5; }
+.cwm-copy-btn:hover { opacity: 1; }
+
+/* Badges */
+.role-badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; }
+.role-badge.editor { background: #f8d7da; color: #721c24; }
+.role-badge.author { background: #d1ecf1; color: #0c5460; }
+.role-badge.subscriber { background: #e2e3e5; color: #383d41; }
+.role-badge.contributor { background: #fff3cd; color: #856404; }
+
+.cwm-status-badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 11px; font-weight: 700; text-transform: capitalize; }
+.cwm-status-approved { background: #d4edda; color: #155724; }
+.cwm-status-pending  { background: #fff3cd; color: #856404; }
+.cwm-status-rejected, .cwm-status-removed { background: #f8d7da; color: #721c24; }
+.cwm-status-none { background: #e9ecef; color: #495057; }
+
+.cwm-count-badge { display: inline-block; padding: 4px 10px; background: #f0f2f5; border-radius: 12px; font-size: 12px; font-weight: 700; color: #2c3e50; }
+
+.cwm-status { display: inline-block; font-weight: 700; font-size: 12px; }
+.cwm-status-online { color: #27ae60; }
+.cwm-status-offline { color: #95a5a6; }
+.cwm-status-warning { color: #f39c12; }
+
+.cwm-date-cell { display: flex; flex-direction: column; gap: 2px; }
+.cwm-date-cell strong { color: #2c3e50; font-size: 12px; }
+.cwm-date-cell small { color: #95a5a6; font-size: 11px; }
+
+.cwm-status-cell { display: flex; flex-direction: column; gap: 2px; }
+.cwm-status-cell small { color: #95a5a6; font-size: 10px; }
+
+.cwm-earnings-cell { display: flex; flex-direction: column; gap: 2px; }
+
+/* Action Menu */
+.cwm-action-menu { position: relative; display: inline-block; }
+.cwm-menu-toggle { width: 32px; height: 32px; border-radius: 8px; border: 1px solid #e0e6ed; background: #fff; cursor: pointer; font-size: 16px; font-weight: 700; color: #555; line-height: 1; display: inline-flex; align-items: center; justify-content: center; transition: all .15s; }
+.cwm-menu-toggle:hover { border-color: #dd9933; color: #dd9933; background: #fff8ec; }
+.cwm-menu-dropdown { position: absolute; right: 0; top: 100%; margin-top: 4px; background: #fff; min-width: 200px; box-shadow: 0 10px 30px rgba(0,0,0,0.15); border-radius: 10px; overflow: hidden; z-index: 100; display: none; border: 1px solid #e8ecf1; }
+.cwm-menu-dropdown.open { display: block; animation: cwmFadeIn .15s ease; }
+@keyframes cwmFadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+.cwm-menu-item { display: block; width: 100%; padding: 10px 14px; text-align: left; background: none; border: none; cursor: pointer; font-size: 13px; color: #2c3e50; text-decoration: none; transition: background .1s; }
+.cwm-menu-item:hover { background: #f8f9fa; color: #dd9933; }
+.cwm-menu-danger:hover { background: #fff5f5 !important; color: #dc3232 !important; }
+.cwm-menu-divider { height: 1px; background: #f0f2f5; margin: 4px 0; }
+
+/* Filter Bar */
+.cwm-filter-bar { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; align-items: center; }
+.cwm-search-wrap { position: relative; flex: 1; min-width: 240px; }
+.cwm-search-icon { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); font-size: 14px; opacity: 0.5; pointer-events: none; }
+#cwm-live-search { width: 100%; padding: 10px 36px 10px 38px; border: 2px solid #e0e6ed; border-radius: 10px; font-size: 13px; background: #fafbfd; outline: none; box-sizing: border-box; font-family: inherit; }
+#cwm-live-search:focus { border-color: #dd9933; background: #fff; box-shadow: 0 0 0 4px rgba(221,153,51,0.12); }
+.cwm-search-clear { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; background: #e0e6ed; border-radius: 50%; text-decoration: none; color: #666; font-size: 14px; }
+.cwm-search-clear:hover { background: #dc3232; color: #fff; }
+
+.cwm-filter-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.cwm-filter-select { padding: 9px 12px; border: 2px solid #e0e6ed; border-radius: 8px; font-size: 12px; background: #fff; cursor: pointer; outline: none; font-family: inherit; font-weight: 600; color: #555; }
+.cwm-filter-select:focus { border-color: #dd9933; }
+
+/* Active filters */
+.cwm-active-filters { display: flex; align-items: center; gap: 8px; padding: 12px 14px; background: #fff8ec; border-radius: 10px; margin-bottom: 16px; flex-wrap: wrap; border: 1px solid #f3d9a8; }
+.cwm-af-label { font-size: 11px; font-weight: 700; color: #8b5a00; text-transform: uppercase; letter-spacing: 0.4px; }
+.cwm-filter-chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px 5px 10px; background: #fff; border: 1px solid #f3d9a8; color: #8b5a00; border-radius: 20px; font-size: 12px; font-weight: 600; text-decoration: none; }
+.cwm-filter-chip:hover { background: #dd9933; color: #fff; border-color: #dd9933; }
+.cwm-chip-x { font-size: 15px; line-height: 1; opacity: 0.7; }
+.cwm-clear-all { font-size: 12px; color: #dc3232; text-decoration: none; font-weight: 700; padding: 5px 10px; }
+.cwm-clear-all:hover { background: #ffeaea; border-radius: 6px; }
+
+/* Results bar */
+.cwm-results-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
+.cwm-results-count { font-size: 13px; color: #555; }
+.cwm-results-count strong { color: #2c3e50; font-size: 15px; }
+
+/* Table Toolbar */
+.cwm-table-toolbar { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: #f8f9fa; border-radius: 10px; margin-bottom: 14px; flex-wrap: wrap; border: 1px solid #e8ecf1; }
+.cwm-checkbox-wrap { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: #555; cursor: pointer; }
+.cwm-checkbox-wrap input { margin: 0; }
+.cwm-bulk-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.cwm-bulk-actions span { font-size: 12px; color: #7f8c8d; }
+.cwm-bulk-actions strong { color: #dd9933; font-size: 14px; }
+
+/* Empty state */
+.cwm-empty-state { text-align: center; padding: 50px 20px; }
+.empty-icon { font-size: 54px; opacity: 0.4; margin-bottom: 12px; }
+.cwm-empty-state h3 { margin: 0 0 6px; color: #555; }
+.cwm-empty-state p { margin: 0; color: #999; }
+.cwm-muted { color: #95a5a6; font-style: italic; }
+
+/* Pagination */
+.cwm-pagination { display: flex; gap: 4px; justify-content: center; margin-top: 20px; flex-wrap: wrap; }
+.cwm-pagination .page-numbers { display: inline-flex; align-items: center; justify-content: center; min-width: 36px; height: 36px; padding: 0 10px; background: #fff; border: 1px solid #e0e6ed; border-radius: 8px; text-decoration: none; color: #2c3e50; font-weight: 700; font-size: 13px; }
+.cwm-pagination .page-numbers:hover { border-color: #dd9933; color: #dd9933; }
+.cwm-pagination .page-numbers.current { background: #dd9933; color: #fff; border-color: #dd9933; }
+
+/* Modal */
+.cwm-modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 100000; align-items: center; justify-content: center; padding: 20px; }
+.cwm-modal.active { display: flex; }
+.cwm-modal-content { background: #fff; border-radius: 14px; width: 100%; max-width: 560px; max-height: 88vh; display: flex; flex-direction: column; box-shadow: 0 25px 60px rgba(0,0,0,0.35); animation: cwmModalIn .2s ease; }
+.cwm-modal-content.cwm-modal-sm { max-width: 420px; }
+@keyframes cwmModalIn { from { opacity: 0; transform: translateY(-15px); } to { opacity: 1; transform: translateY(0); } }
+.cwm-modal-header { padding: 18px 22px; border-bottom: 1px solid #f0f2f5; display: flex; justify-content: space-between; align-items: center; }
+.cwm-modal-header h3 { margin: 0; font-size: 16px; color: #2c3e50; }
+.cwm-modal-close { background: none; border: 0; font-size: 26px; color: #999; cursor: pointer; padding: 0; height: 32px; border-radius: 50%; }
+.cwm-modal-close:hover { background: #f5f5f5; color: #dc3232; }
+.cwm-modal-body { padding: 22px; overflow-y: auto; flex: 1; }
+.cwm-modal-footer { padding: 14px 22px; border-top: 1px solid #f0f2f5; display: flex; justify-content: flex-end; gap: 10px; }
+.cwm-loading { text-align: center; padding: 30px; }
+.cwm-spinner { display: inline-block; width: 32px; height: 32px; border: 3px solid #f3f3f3; border-top-color: #dd9933; border-radius: 50%; animation: cwmSpin .8s linear infinite; }
+@keyframes cwmSpin { to { transform: rotate(360deg); } }
+
+/* Toast */
+.cwm-toast { position: fixed; top: 40px; right: 20px; padding: 14px 22px; border-radius: 10px; color: #fff; z-index: 100001; max-width: 400px; box-shadow: 0 10px 30px rgba(0,0,0,0.2); transform: translateX(120%); transition: transform .3s; font-size: 14px; font-weight: 600; }
+.cwm-toast.show { transform: translateX(0); }
+.cwm-toast.success { background: linear-gradient(135deg,#27ae60,#1e8449); }
+.cwm-toast.error { background: linear-gradient(135deg,#e74c3c,#c0392b); }
+.cwm-toast.info { background: linear-gradient(135deg,#3498db,#2980b9); }
+
+/* User detail modal content */
+.cwm-user-detail-header { display: flex; gap: 16px; align-items: center; margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid #f0f2f5; }
+.cwm-user-detail-header img { border-radius: 50%; }
+.cwm-user-detail-name { font-size: 20px; font-weight: 700; color: #2c3e50; }
+.cwm-user-detail-email { font-size: 13px; color: #7f8c8d; margin-top: 2px; }
+.cwm-user-detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.cwm-detail-item { padding: 12px; background: #fafbfc; border-radius: 8px; border: 1px solid #e8ecf1; }
+.cwm-detail-item .label { font-size: 11px; color: #7f8c8d; text-transform: uppercase; font-weight: 700; letter-spacing: 0.3px; margin-bottom: 4px; }
+.cwm-detail-item .value { font-size: 14px; color: #2c3e50; font-weight: 600; word-break: break-word; }
+
+/* Responsive */
+@media (max-width: 782px) {
+    .cwm-management-wrap { padding: 12px; }
+    .cwm-stats-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
+    .cwm-stat-card { padding: 12px; gap: 10px; }
+    .stat-icon-wrap { width: 40px; height: 40px; font-size: 18px; }
+    .stat-number { font-size: 18px; }
+    .cwm-tabs { padding: 6px 6px 0; }
+    .cwm-tab { padding: 10px 14px; font-size: 12px; }
+    .cwm-section { padding: 16px; }
+    .cwm-filter-bar { flex-direction: column; align-items: stretch; }
+    .cwm-filter-form { width: 100%; }
+    .cwm-filter-select { flex: 1; }
+    .cwm-table thead { display: none; }
+    .cwm-table tbody tr { display: block; margin-bottom: 14px; border: 1px solid #e8ecf1; border-radius: 10px; padding: 12px; background: #fff; }
+    .cwm-table tbody td { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #f5f5f5; text-align: right; }
+    .cwm-table tbody td:last-child { border-bottom: 0; }
+    .cwm-table tbody td::before { content: attr(data-label); font-weight: 700; color: #2c3e50; margin-right: 10px; text-align: left; font-size: 11px; text-transform: uppercase; }
+    .cwm-user-cell { justify-content: flex-end; }
+    .cwm-overview-grid { grid-template-columns: 1fr; }
+    .cwm-recent-users { grid-template-columns: 1fr; }
+    .cwm-user-detail-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 480px) {
+    .cwm-stats-grid { grid-template-columns: 1fr; }
+    .cwm-page-header h1 { font-size: 20px; }
+    .cwm-bulk-actions { width: 100%; }
+}
+</style>
+
+<script>
+jQuery(document).ready(function($) {
+
+    /* ============================================================
+       TOAST
+    ============================================================ */
+    function showToast(type, msg) {
+        $('.cwm-toast').remove();
+        var $t = $('<div class="cwm-toast ' + type + '">' + msg + '</div>');
+        $('body').append($t);
+        setTimeout(function() { $t.addClass('show'); }, 10);
+        setTimeout(function() { $t.removeClass('show'); setTimeout(function() { $t.remove(); }, 300); }, 4000);
+    }
+
+    /* ============================================================
+       ACTION MENU DROPDOWNS
+    ============================================================ */
+    $(document).on('click', '.cwm-menu-toggle', function(e) {
+        e.stopPropagation();
+        var $dd = $(this).next('.cwm-menu-dropdown');
+        var isOpen = $dd.hasClass('open');
+        $('.cwm-menu-dropdown').removeClass('open');
+        if (!isOpen) $dd.addClass('open');
+    });
+    $(document).on('click', function() {
+        $('.cwm-menu-dropdown').removeClass('open');
+    });
+    $(document).on('click', '.cwm-menu-dropdown', function(e) {
+        e.stopPropagation();
+    });
+
+    /* ============================================================
+       COPY EMAIL
+    ============================================================ */
+    $(document).on('click', '.cwm-copy-btn', function(e) {
+        e.preventDefault();
+        var text = $(this).data('copy');
+        if (navigator.clipboard) {
+            navigator.clipboard.writeText(text).then(function() {
+                showToast('success', '📋 Copied: ' + text);
+            });
+        }
+    });
+
+    /* ============================================================
+       LIVE SEARCH
+    ============================================================ */
+    var searchTimer;
+    $('#cwm-live-search').on('input', function() {
+        var val = $(this).val();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(function() {
+            var url = new URL(window.location.href);
+            url.searchParams.set('cwm_search', val);
+            url.searchParams.set('paged', 1);
+            window.location.href = url.toString();
+        }, 700);
+    });
+
+    /* Keyboard shortcut */
+    $(document).on('keydown', function(e) {
+        if (e.key === '/' && !$(e.target).is('input, textarea, select')) {
+            e.preventDefault();
+            $('#cwm-live-search').focus();
+        }
+        if (e.key === 'Escape') {
+            $('.cwm-modal').removeClass('active');
+        }
+    });
+
+    /* ============================================================
+       BULK SELECT
+    ============================================================ */
+    function updateBulkUI() {
+        var count = $('.cwm-row-check:checked').length;
+        $('.cwm-selected-count').text(count);
+        if (count > 0) {
+            $('.cwm-bulk-actions').show();
+        } else {
+            $('.cwm-bulk-actions').hide();
+        }
+    }
+
+    $(document).on('change', '.cwm-select-all-users, .cwm-select-all-users-top, .cwm-select-all-writers, .cwm-select-all-writers-top', function() {
+        var isChecked = $(this).prop('checked');
+        $('.cwm-row-check').prop('checked', isChecked);
+        $('.cwm-select-all-users, .cwm-select-all-users-top, .cwm-select-all-writers, .cwm-select-all-writers-top').prop('checked', isChecked);
+        updateBulkUI();
+    });
+
+    $(document).on('change', '.cwm-row-check', function() {
+        updateBulkUI();
+    });
+
+    $(document).on('click', '.cwm-bulk-clear', function() {
+        $('.cwm-row-check, .cwm-select-all-users, .cwm-select-all-users-top, .cwm-select-all-writers, .cwm-select-all-writers-top').prop('checked', false);
+        updateBulkUI();
+    });
+
+    /* Bulk suspend */
+    $(document).on('click', '.cwm-bulk-suspend', function() {
+        var ids = $('.cwm-row-check:checked').map(function() { return $(this).val(); }).get();
+        if (!ids.length) return;
+
+        showConfirm(
+            'Suspend ' + ids.length + ' user(s)?',
+            'They will be logged out immediately. This can be reversed.',
+            function() {
+                var completed = 0;
+                var failed = 0;
+                ids.forEach(function(id) {
+                    $.post(cwm_ajax.url, {
+                        action: 'suspend_user',
+                        user_id: id,
+                        nonce: cwm_ajax.nonce
+                    }, function(res) {
+                        if (res.success) completed++;
+                        else failed++;
+                    }).always(function() {
+                        if (completed + failed === ids.length) {
+                            showToast('success', '✅ ' + completed + ' suspended' + (failed ? ' (' + failed + ' failed)' : ''));
+                            setTimeout(function() { location.reload(); }, 1200);
+                        }
+                    });
+                });
+            }
+        );
+    });
+
+    /* Bulk make editor */
+    $(document).on('click', '.cwm-bulk-make-editor', function() {
+        var ids = $('.cwm-row-check:checked').map(function() { return $(this).val(); }).get();
+        if (!ids.length) return;
+
+        showConfirm(
+            'Make ' + ids.length + ' user(s) Editor?',
+            'They will get full editor permissions on this site.',
+            function() {
+                var completed = 0;
+                ids.forEach(function(id) {
+                    $.post(cwm_ajax.url, {
+                        action: 'make_editor',
+                        user_id: id,
+                        nonce: cwm_ajax.nonce
+                    }, function(res) {
+                        if (res.success) completed++;
+                    }).always(function() {
+                        if (completed === ids.length) {
+                            showToast('success', '✅ Promoted ' + completed + ' user(s)');
+                            setTimeout(function() { location.reload(); }, 1200);
+                        }
+                    });
+                });
+            }
+        );
+    });
+
+    /* Bulk email */
+    $(document).on('click', '.cwm-bulk-email', function() {
+        var ids = $('.cwm-row-check:checked').map(function() { return $(this).val(); }).get();
+        if (!ids.length) return;
+
+        var body = prompt('Bulk email body:\n(Will be sent to ' + ids.length + ' user(s))');
+        if (!body) return;
+
+        showToast('info', '📧 Sending to ' + ids.length + ' user(s)...');
+
+        $.post(cwm_ajax.url, {
+            action: 'cwm_bulk_email',
+            user_ids: ids,
+            subject: 'Message from ' + document.title.split('‹')[0].trim(),
+            body: body,
+            nonce: cwm_ajax.nonce
+        }, function(res) {
+            if (res.success) {
+                showToast('success', '✅ ' + res.data.sent + ' email(s) sent');
+                $('.cwm-row-check').prop('checked', false);
+                updateBulkUI();
+            } else {
+                showToast('error', res.data || 'Failed');
+            }
+        });
+    });
+
+    /* ============================================================
+       SINGLE ACTIONS
+    ============================================================ */
+    $(document).on('click', '.cwm-make-editor', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('Promote to Editor?', name + ' will get editor permissions.', function() {
+            processAction('make_editor', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-make-writer', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('Make Writer?', name + ' will get writer access.', function() {
+            processAction('make_writer', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-remove-writer', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('Remove Writer Role?', name + ' will be downgraded to Subscriber.', function() {
+            processAction('remove_writer_role', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-remove-editor', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('Remove Editor Role?', name + ' will be downgraded to Subscriber.', function() {
+            processAction('remove_editor_role', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-force-logout', function() {
+        var id = $(this).data('user-id');
+        showConfirm('Force Logout?', 'User will be logged out from all devices.', function() {
+            processAction('force_logout_user', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-suspend-user', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('Suspend User?', name + ' will be logged out and unable to login.', function() {
+            processAction('suspend_user', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-unsuspend-user', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('Unsuspend User?', name + ' will regain access to their account.', function() {
+            processAction('unsuspend_user', { user_id: id });
+        });
+    });
+
+    $(document).on('click', '.cwm-delete-user', function() {
+        var id = $(this).data('user-id');
+        var name = $(this).data('user-name') || 'this user';
+        showConfirm('⚠️ DELETE USER?', 'This is PERMANENT. ' + name + ' and all their content will be deleted.', function() {
+            processAction('delete_user', { user_id: id });
+        });
+    });
+
+    /* ============================================================
+       CONFIRM MODAL
+    ============================================================ */
+    var confirmCallback = null;
+    function showConfirm(title, msg, callback) {
+        $('#cwm-confirm-title').text(title);
+        $('#cwm-confirm-message').text(msg);
+        $('#cwmConfirmModal').addClass('active');
+        confirmCallback = callback;
+    }
+
+    $('#cwm-confirm-yes').on('click', function() {
+        $('#cwmConfirmModal').removeClass('active');
+        if (confirmCallback) {
+            var cb = confirmCallback;
+            confirmCallback = null;
+            cb();
+        }
+    });
+
+    /* ============================================================
+       ACTION PROCESSOR
+    ============================================================ */
+    function processAction(action, data) {
+        $.post(cwm_ajax.url, $.extend({ action: action, nonce: cwm_ajax.nonce }, data), function(res) {
+            if (res.success) {
+                showToast('success', '✅ ' + (res.data.message || res.data || 'Done'));
+                setTimeout(function() { location.reload(); }, 1200);
+            } else {
+                showToast('error', '❌ ' + (res.data || 'Error'));
+            }
+        }).fail(function() {
+            showToast('error', '❌ Network error');
+        });
+    }
+
+    /* ============================================================
+       ✅ USER DETAIL MODAL (FIXED — handles both classes)
+    ============================================================ */
+    $(document).on('click', '.cwm-view-user, .cwu-view', function() {
+        var id = $(this).data('user-id');
+        if (!id) return;
+
+        $('#cwm-user-modal-body').html('<div class="cwm-loading"><div class="cwm-spinner"></div></div>');
+        $('#cwmUserModal').addClass('active');
+
+        $.post(cwm_ajax.url, {
+            action: 'cwm_get_user_details',
+            user_id: id,
+            nonce: cwm_ajax.nonce
+        }, function(res) {
+            if (res.success) {
+                $('#cwm-user-modal-body').html(res.data);
+            } else {
+                $('#cwm-user-modal-body').html('<p style="color:#dc3232;">❌ ' + (res.data || 'Error loading user details.') + '</p>');
+            }
+        }).fail(function() {
+            $('#cwm-user-modal-body').html('<p style="color:#dc3232;">❌ Network error.</p>');
+        });
+    });
+
+    /* ============================================================
+       MODAL CLOSE
+    ============================================================ */
+    $(document).on('click', '.cwm-modal-close', function() {
+        $(this).closest('.cwm-modal').removeClass('active');
+    });
+    $(document).on('click', '.cwm-modal', function(e) {
+        if (e.target === this) $(this).removeClass('active');
+    });
+
+    /* ============================================================
+       REFRESH ACTIVITY
+    ============================================================ */
+    $('#cwm-refresh-activity').on('click', function() {
+        var $btn = $(this).prop('disabled', true).html('🔄 Refreshing...');
+        location.reload();
+    });
+
+    /* ============================================================
+       EXPORT CSV
+    ============================================================ */
+    $(document).on('click', '.cwm-export, #cwm-export-all', function() {
+        var $btn = $(this);
+        var originalText = $btn.html();
+        var type = $btn.data('type') || 'all';
+        $btn.prop('disabled', true).html('⏳ Preparing...');
+
+        var filters = {
+            cwm_search: new URLSearchParams(window.location.search).get('cwm_search') || '',
+            cwm_role: new URLSearchParams(window.location.search).get('cwm_role') || '',
+            cwm_writer_status: new URLSearchParams(window.location.search).get('cwm_writer_status') || '',
+            cwm_login_status: new URLSearchParams(window.location.search).get('cwm_login_status') || ''
+        };
+
+        $.post(cwm_ajax.url, {
+            action: 'cwm_export_users_csv',
+            type: type,
+            filters: JSON.stringify(filters),
+            nonce: cwm_ajax.nonce
+        }, function(res) {
+            if (res.success && res.data.url) {
+                window.open(res.data.url, '_blank');
+                showToast('success', '📥 CSV export started!');
+            } else {
+                showToast('error', '❌ ' + (res.data || 'Export failed'));
+            }
+        }).fail(function() {
+            showToast('error', '❌ Network error');
+        }).always(function() {
+            $btn.prop('disabled', false).html(originalText);
+        });
+    });
+
+});
+</script>
