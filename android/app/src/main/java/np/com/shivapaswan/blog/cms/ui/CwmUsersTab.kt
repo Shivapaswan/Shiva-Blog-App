@@ -150,8 +150,8 @@ fun CwmUsersTab(
                 }
             }
 
-            message?.let { Text(it, color = Color(0xFF166534), style = MaterialTheme.typography.bodySmall) }
-            errorMsg?.let { Text(it, color = Color(0xFFB91C1C), style = MaterialTheme.typography.bodySmall) }
+            message?.let { Text(it, color = Color(0xFF4ADE80), style = MaterialTheme.typography.bodySmall) }
+            errorMsg?.let { Text(it, color = Color(0xFFFCA5A5), style = MaterialTheme.typography.bodySmall) }
         }
 
         if (loading && users.isEmpty()) {
@@ -165,7 +165,10 @@ fun CwmUsersTab(
             ) {
                 items(filtered, key = { it.id }) { user ->
                     val isSelf = user.id == currentUserId
-                    Card(modifier = Modifier.fillMaxWidth()) {
+                    Card(
+                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(

@@ -109,30 +109,30 @@ fun WriterApplyView(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.EditNote, contentDescription = null, tint = BrandSlate)
+                    Icon(Icons.Default.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                     Text(
                         text = "Apply to Become a Content Writer",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = BrandSlate,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
                 }
                 Text(
                     text = "Subscriber accounts can apply here to unlock Nepali & English article publishing, media uploads, and editorial workflow tools once approved by an editor.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = BrandSlate,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
             }
         }
 
         errorMsg?.let { err ->
-            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2))) {
-                Text(err, color = Color(0xFF991B1B), modifier = Modifier.padding(12.dp))
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A))) {
+                Text(err, color = Color(0xFFFECACA), modifier = Modifier.padding(12.dp))
             }
         }
         infoMsg?.let { msg ->
-            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFDCFCE7))) {
-                Text(msg, color = Color(0xFF166534), modifier = Modifier.padding(12.dp))
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF052E16))) {
+                Text(msg, color = Color(0xFFBBF7D0), modifier = Modifier.padding(12.dp))
             }
         }
 

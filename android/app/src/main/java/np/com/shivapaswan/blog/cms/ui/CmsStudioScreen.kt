@@ -2,8 +2,10 @@ package np.com.shivapaswan.blog.cms.ui
 
 import android.net.Uri
 import android.text.Html
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,19 +23,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Image
@@ -53,21 +56,20 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -80,11 +82,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -96,6 +101,7 @@ import np.com.shivapaswan.blog.cms.model.CmsMediaItem
 import np.com.shivapaswan.blog.cms.model.CmsNotificationItem
 import np.com.shivapaswan.blog.cms.model.PopularTag
 import np.com.shivapaswan.blog.data.model.BlogCategory
+import np.com.shivapaswan.blog.ui.theme.BrandBurntOrange
 import np.com.shivapaswan.blog.ui.theme.BrandGold
 import np.com.shivapaswan.blog.ui.theme.BrandSlate
 import np.com.shivapaswan.blog.ui.viewmodel.MainViewModel
@@ -105,14 +111,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private enum class CmsTab(val label: String) {
-    DASHBOARD("Dashboard"),
-    EDITOR("Editor"),
-    ARTICLES("Articles"),
-    MEDIA("Media"),
-    ALERTS("Alerts"),
-    REVIEW("Review"),
-    USERS("Users"),
+private enum class CmsView(val title: String) {
+    HOME("Shiva Blog CMS"),
+    EDITOR("Article Editor"),
+    MEDIA("Media Library"),
+    ALERTS("Editorial Alerts"),
+    REVIEW("Review Queue"),
+    USERS("Manage Writers & Users"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -132,8 +137,10 @@ fun CmsStudioScreen(
 
     if (profile == null) {
         Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                     title = { Text("Shiva Blog CMS Studio") },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
@@ -150,8 +157,15 @@ fun CmsStudioScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Sign in to access Shiva Blog CMS Studio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        "Sign in to access Shiva Blog CMS Studio",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
                     Text(
                         "Writers and editors can draft Nepali & English articles, upload images, and manage editorial submissions.",
                         style = MaterialTheme.typography.bodySmall,
@@ -169,8 +183,10 @@ fun CmsStudioScreen(
 
     if (!profile.isApprovedForCms) {
         Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                     title = { Text("Writer Onboarding") },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
@@ -180,7 +196,11 @@ fun CmsStudioScreen(
                 )
             },
         ) { padding ->
-            Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+            ) {
                 WriterApplyView(
                     profile = profile,
                     cmsRepo = cmsRepo,
@@ -191,20 +211,9 @@ fun CmsStudioScreen(
         return
     }
 
-    val availableTabs = remember(profile.role, profile.capabilities) {
-        buildList {
-            add(CmsTab.DASHBOARD)
-            add(CmsTab.EDITOR)
-            add(CmsTab.ARTICLES)
-            add(CmsTab.MEDIA)
-            add(CmsTab.ALERTS)
-            if (profile.role.isReviewer) add(CmsTab.REVIEW)
-            if (profile.role.isCwmManager || profile.capabilities.canManageWriters) add(CmsTab.USERS)
-        }
-    }
-
-    var currentTab by remember { mutableStateOf(CmsTab.DASHBOARD) }
+    var currentView by remember { mutableStateOf(CmsView.HOME) }
     var articles by remember { mutableStateOf<List<CmsArticle>>(emptyList()) }
+    var totalCountServer by remember { mutableIntStateOf(0) }
     var pendingQueue by remember { mutableStateOf<List<CmsArticle>>(emptyList()) }
     var localDrafts by remember { mutableStateOf<List<CmsArticle>>(emptyList()) }
     var mediaItems by remember { mutableStateOf<List<CmsMediaItem>>(emptyList()) }
@@ -214,10 +223,9 @@ fun CmsStudioScreen(
     var bannerMsg by remember { mutableStateOf<String?>(null) }
     var bannerErr by remember { mutableStateOf<String?>(null) }
 
-    // Articles filter, sort, pagination & preview state
+    // Submissions filter, sort & preview state
     var artSearch by remember { mutableStateOf("") }
     var artStatusFilter by remember { mutableStateOf("all") }
-    var artCategoryFilter by remember { mutableStateOf<Int?>(null) }
     var artSortBy by remember { mutableStateOf("modified") }
     var artSortOrder by remember { mutableStateOf("DESC") }
     var artPage by remember { mutableIntStateOf(1) }
@@ -225,7 +233,6 @@ fun CmsStudioScreen(
     var previewArticle by remember { mutableStateOf<CmsArticle?>(null) }
     var editorialCommentText by remember { mutableStateOf("") }
 
-    // Editor state
     fun emptyDraft(): CmsArticle = CmsArticle(
         localId = "draft_${System.currentTimeMillis()}",
         title = "",
@@ -246,6 +253,10 @@ fun CmsStudioScreen(
     var reviewRejectTarget by remember { mutableStateOf<CmsArticle?>(null) }
     var reviewRejectReason by remember { mutableStateOf("") }
 
+    BackHandler(enabled = currentView != CmsView.HOME) {
+        currentView = CmsView.HOME
+    }
+
     fun refreshLocalDrafts() {
         scope.launch {
             localDrafts = dao.getAllDrafts().map(CmsArticle::fromEntity)
@@ -254,22 +265,25 @@ fun CmsStudioScreen(
 
     fun refreshArticlesPage(targetPage: Int = artPage) {
         scope.launch {
+            loadingCms = true
             runCatching {
                 cmsRepo.fetchManagedArticles(
                     page = targetPage,
                     perPage = 20,
                     status = artStatusFilter.takeIf { it != "all" },
-                    categoryId = artCategoryFilter,
+                    categoryId = null,
                     search = artSearch.takeIf { it.isNotBlank() },
                     orderBy = artSortBy,
                     order = artSortOrder,
                 )
-            }.onSuccess { (list, _, totalPages) ->
+            }.onSuccess { (list, total, totalPages) ->
                 articles = list
+                totalCountServer = total
                 artTotalPages = totalPages.coerceAtLeast(1)
             }.onFailure {
                 bannerErr = it.message
             }
+            loadingCms = false
         }
     }
 
@@ -283,13 +297,14 @@ fun CmsStudioScreen(
                     page = artPage,
                     perPage = 20,
                     status = artStatusFilter.takeIf { it != "all" },
-                    categoryId = artCategoryFilter,
+                    categoryId = null,
                     search = artSearch.takeIf { it.isNotBlank() },
                     orderBy = artSortBy,
                     order = artSortOrder,
                 )
-            }.onSuccess { (list, _, totalPages) ->
+            }.onSuccess { (list, total, totalPages) ->
                 articles = list
+                totalCountServer = total
                 artTotalPages = totalPages.coerceAtLeast(1)
             }
             if (profile.role.isReviewer) {
@@ -305,7 +320,7 @@ fun CmsStudioScreen(
 
     LaunchedEffect(profile.id) { refreshAllCmsData() }
 
-    // Debounced automatic draft saving (local Room + offline queue)
+    // Debounced auto-save to Room offline queue
     LaunchedEffect(
         editingArticle.localId,
         editingArticle.title,
@@ -385,11 +400,11 @@ fun CmsStudioScreen(
                     CmsArticleStatus.PENDING -> "Submitted for editorial review."
                     else -> "Draft saved to server."
                 }
+                currentView = CmsView.HOME
                 refreshAllCmsData()
             } catch (conflict: CmsConflictException) {
                 conflictState = conflict
             } catch (e: Exception) {
-                // Keep in local Room queue for offline auto-sync
                 val nowIso = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
                 dao.upsertDraft(payload.copy(pendingSync = true, updatedAt = nowIso).toEntity())
                 DraftSyncWorker.enqueue(context)
@@ -402,200 +417,462 @@ fun CmsStudioScreen(
     }
 
     val unreadAlerts = notifications.count { !it.read }
+    val totalStat = maxOf(totalCountServer, articles.size) + localDrafts.size
+    val publishedCount = articles.count { it.status == CmsArticleStatus.PUBLISHED }
+    val pendingCount = articles.count { it.status == CmsArticleStatus.PENDING }
+    val draftCount = articles.count { it.status == CmsArticleStatus.DRAFT } + localDrafts.size
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Shiva Blog CMS") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                ),
+                title = {
+                    Column {
+                        Text(
+                            text = currentView.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = profile.wpRoleLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BrandGold,
+                        )
+                    }
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        if (currentView == CmsView.HOME) onBack() else currentView = CmsView.HOME
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        currentView = if (currentView == CmsView.MEDIA) CmsView.HOME else CmsView.MEDIA
+                    }) {
+                        Icon(
+                            Icons.Default.PhotoLibrary,
+                            contentDescription = "Media Library",
+                            tint = if (currentView == CmsView.MEDIA) BrandGold else MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
+                    IconButton(onClick = {
+                        currentView = if (currentView == CmsView.ALERTS) CmsView.HOME else CmsView.ALERTS
+                    }) {
+                        if (unreadAlerts > 0) {
+                            BadgedBox(badge = { Badge { Text("$unreadAlerts") } }) {
+                                Icon(
+                                    Icons.Default.Notifications,
+                                    contentDescription = "Editorial Alerts",
+                                    tint = if (currentView == CmsView.ALERTS) BrandGold else MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
+                        } else {
+                            Icon(
+                                Icons.Default.Notifications,
+                                contentDescription = "Editorial Alerts",
+                                tint = if (currentView == CmsView.ALERTS) BrandGold else MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
+                    }
+                    if (profile.role.isReviewer) {
+                        IconButton(onClick = {
+                            currentView = if (currentView == CmsView.REVIEW) CmsView.HOME else CmsView.REVIEW
+                        }) {
+                            Icon(
+                                Icons.Default.RateReview,
+                                contentDescription = "Review Queue",
+                                tint = if (currentView == CmsView.REVIEW) BrandGold else MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
+                    }
+                    if (profile.role.isCwmManager || profile.capabilities.canManageWriters) {
+                        IconButton(onClick = {
+                            currentView = if (currentView == CmsView.USERS) CmsView.HOME else CmsView.USERS
+                        }) {
+                            Icon(
+                                Icons.Default.Group,
+                                contentDescription = "Manage Writers & Users",
+                                tint = if (currentView == CmsView.USERS) BrandGold else MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
+                    }
                     IconButton(onClick = { refreshAllCmsData() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh CMS")
                     }
                 },
             )
         },
-        bottomBar = {
-            if (availableTabs.size <= 5) {
-                NavigationBar {
-                    availableTabs.forEach { tab ->
-                        NavigationBarItem(
-                            selected = currentTab == tab,
-                            onClick = { currentTab = tab },
-                            icon = {
-                                val icon = when (tab) {
-                                    CmsTab.DASHBOARD -> Icons.Default.Dashboard
-                                    CmsTab.EDITOR -> Icons.Default.Edit
-                                    CmsTab.ARTICLES -> Icons.Default.Article
-                                    CmsTab.MEDIA -> Icons.Default.PhotoLibrary
-                                    CmsTab.ALERTS -> Icons.Default.Notifications
-                                    CmsTab.REVIEW -> Icons.Default.RateReview
-                                    CmsTab.USERS -> Icons.Default.Group
-                                }
-                                if (tab == CmsTab.ALERTS && unreadAlerts > 0) {
-                                    BadgedBox(badge = { Badge { Text("$unreadAlerts") } }) {
-                                        Icon(icon, contentDescription = tab.label)
-                                    }
-                                } else {
-                                    Icon(icon, contentDescription = tab.label)
-                                }
-                            },
-                            label = { Text(tab.label, maxLines = 1) },
-                        )
-                    }
-                }
-            } else {
-                ScrollableTabRow(selectedTabIndex = availableTabs.indexOf(currentTab).coerceAtLeast(0)) {
-                    availableTabs.forEach { tab ->
-                        Tab(
-                            selected = currentTab == tab,
-                            onClick = { currentTab = tab },
-                            text = {
-                                Text(
-                                    if (tab == CmsTab.ALERTS && unreadAlerts > 0) "${tab.label} ($unreadAlerts)" else tab.label,
-                                )
-                            },
-                        )
-                    }
+        floatingActionButton = {
+            if (currentView == CmsView.HOME) {
+                FloatingActionButton(
+                    onClick = {
+                        editingArticle = emptyDraft()
+                        lastSavedLabel = null
+                        currentView = CmsView.EDITOR
+                    },
+                    containerColor = BrandGold,
+                    contentColor = BrandSlate,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Compose New Article")
                 }
             }
         },
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            // Subtle accent bar / loading progress bar matching Screenshot 1
+            if (loadingCms) {
+                LinearProgressIndicator(
+                    color = BrandGold,
+                    trackColor = BrandBurntOrange.copy(alpha = 0.25f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(BrandGold.copy(alpha = 0.55f)),
+                )
+            }
+
             bannerErr?.let { err ->
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                 ) {
-                    Text(err, color = Color(0xFF991B1B), modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        err,
+                        color = Color(0xFFFECACA),
+                        modifier = Modifier.padding(10.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
             bannerMsg?.let { msg ->
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFDCFCE7)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF052E16)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                 ) {
-                    Text(msg, color = Color(0xFF166534), modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        msg,
+                        color = Color(0xFFBBF7D0),
+                        modifier = Modifier.padding(10.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
 
-            when (currentTab) {
-                CmsTab.DASHBOARD -> {
-                    val publishedCount = articles.count { it.status == CmsArticleStatus.PUBLISHED }
-                    val pendingCount = articles.count { it.status == CmsArticleStatus.PENDING }
-                    val draftCount = articles.count { it.status == CmsArticleStatus.DRAFT } + localDrafts.size
-
-                    LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        item {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            when (currentView) {
+                CmsView.HOME -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            // 4 Stat Cards (Total, Published, Pending, Draft) matching Screenshot 1
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                StatCard("Total", "$totalStat", Modifier.weight(1f))
                                 StatCard("Published", "$publishedCount", Modifier.weight(1f))
                                 StatCard("Pending", "$pendingCount", Modifier.weight(1f))
-                                StatCard("Drafts", "$draftCount", Modifier.weight(1f))
+                                StatCard("Draft", "$draftCount", Modifier.weight(1f))
                             }
-                        }
 
-                        item {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                                Button(
-                                    onClick = {
-                                        editingArticle = emptyDraft()
-                                        lastSavedLabel = null
-                                        currentTab = CmsTab.EDITOR
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = BrandGold, contentColor = BrandSlate),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(Icons.Default.Add, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("New Article", fontWeight = FontWeight.Bold)
-                                }
-                                OutlinedButton(
-                                    onClick = { currentTab = CmsTab.ARTICLES },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text("My Articles")
-                                }
-                            }
-                        }
-
-                        if (localDrafts.isNotEmpty()) {
-                            item {
-                                Text("Offline Local Drafts (${localDrafts.size})", fontWeight = FontWeight.Bold)
-                            }
-                            items(localDrafts, key = { it.localId }) { draft ->
-                                Card(
+                            // Pill Search Bar matching Screenshot 1
+                            Surface(
+                                shape = RoundedCornerShape(24.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
-                                            editingArticle = draft
-                                            currentTab = CmsTab.EDITOR
-                                        },
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(draft.title.ifBlank { "Untitled Draft" }, fontWeight = FontWeight.Bold)
+                                    Icon(
+                                        Icons.Default.Search,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (artSearch.isEmpty()) {
                                             Text(
-                                                "Queued locally · ${draft.updatedAt}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = BrandGold,
+                                                "Search articles...",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
-                                        TextButton(onClick = {
-                                            editingArticle = draft
-                                            currentTab = CmsTab.EDITOR
-                                        }) { Text("Resume") }
+                                        BasicTextField(
+                                            value = artSearch,
+                                            onValueChange = {
+                                                artSearch = it
+                                                artPage = 1
+                                                refreshArticlesPage(1)
+                                            },
+                                            singleLine = true,
+                                            textStyle = TextStyle(
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                fontSize = 14.sp,
+                                            ),
+                                            cursorBrush = SolidColor(BrandGold),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                    if (artSearch.isNotEmpty()) {
+                                        Icon(
+                                            Icons.Default.Clear,
+                                            contentDescription = "Clear",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .clickable {
+                                                    artSearch = ""
+                                                    artPage = 1
+                                                    refreshArticlesPage(1)
+                                                },
+                                        )
                                     }
                                 }
                             }
-                        }
 
-                        item {
-                            Text("Recent Articles", fontWeight = FontWeight.Bold)
-                        }
-                        if (loadingCms && articles.isEmpty()) {
-                            item {
-                                Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator(color = BrandGold)
+                            // Status Filter Pills matching Screenshot 1
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(
+                                    listOf(
+                                        "all" to "All",
+                                        "published" to "Published",
+                                        "pending" to "Pending",
+                                        "draft" to "Draft",
+                                        "rejected" to "Rejected",
+                                    ),
+                                ) { (key, label) ->
+                                    val selected = artStatusFilter == key
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) BrandBurntOrange else MaterialTheme.colorScheme.surface,
+                                        border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                        modifier = Modifier.clickable {
+                                            artStatusFilter = key
+                                            artPage = 1
+                                            refreshArticlesPage(1)
+                                        },
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) Color(0xFFFFEDD5) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                        )
+                                    }
                                 }
                             }
-                        } else {
-                            items(articles.take(6), key = { it.localId }) { art ->
-                                Card(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { previewArticle = art },
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
+
+                            // Submissions Header + Date / Title Sort Pills matching Screenshot 1
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "My Submissions (${articles.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SortTogglePill(
+                                        label = "Date",
+                                        selected = artSortBy == "modified",
+                                        onClick = {
+                                            artSortBy = "modified"
+                                            artSortOrder = "DESC"
+                                            refreshArticlesPage(1)
+                                        },
+                                    )
+                                    SortTogglePill(
+                                        label = "Title",
+                                        selected = artSortBy == "title",
+                                        onClick = {
+                                            artSortBy = "title"
+                                            artSortOrder = "ASC"
+                                            refreshArticlesPage(1)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        // Submissions + Offline Local Drafts List
+                        LazyColumn(
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (localDrafts.isNotEmpty()) {
+                                items(localDrafts, key = { "local_${it.localId}" }) { draft ->
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, BrandGold.copy(alpha = 0.4f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                editingArticle = draft
+                                                currentView = CmsView.EDITOR
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    draft.title.ifBlank { "Untitled Offline Draft" },
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    "Offline Auto-Save · ${draft.updatedAt}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = BrandGold,
+                                                )
+                                            }
                                             Text(
-                                                art.title.ifBlank { "Untitled" },
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.weight(1f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                "Resume",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = BrandGold,
+                                                fontWeight = FontWeight.Bold,
                                             )
-                                            StatusPill(art.status)
                                         }
+                                    }
+                                }
+                            }
+
+                            if (!loadingCms && articles.isEmpty() && localDrafts.isEmpty()) {
+                                item {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 36.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
                                         Text(
-                                            art.updatedAt.substringBefore("T"),
-                                            style = MaterialTheme.typography.labelSmall,
+                                            "No submissions yet. Tap + to compose an article.",
+                                            style = MaterialTheme.typography.bodyMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
+                            } else {
+                                items(articles, key = { it.localId }) { art ->
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    art.title.ifBlank { "Untitled" },
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.weight(1f),
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                StatusPill(art.status)
+                                            }
+                                            art.rejectionReason?.let { reason ->
+                                                Text(
+                                                    "Revision Note: $reason",
+                                                    color = Color(0xFFFCA5A5),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                            }
+                                            Text(
+                                                "Updated ${art.updatedAt.substringBefore("T")} · Comments: ${art.editorialComments.size}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                OutlinedButton(onClick = {
+                                                    editingArticle = art
+                                                    currentView = CmsView.EDITOR
+                                                }) {
+                                                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Edit")
+                                                }
+                                                OutlinedButton(onClick = { previewArticle = art }) {
+                                                    Icon(Icons.Default.Preview, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Preview & History")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (artTotalPages > 1) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                            ) {
+                                TextButton(
+                                    enabled = artPage > 1,
+                                    onClick = {
+                                        artPage -= 1
+                                        refreshArticlesPage(artPage)
+                                    },
+                                ) { Text("Previous") }
+                                Text("Page $artPage / $artTotalPages", style = MaterialTheme.typography.labelMedium)
+                                TextButton(
+                                    enabled = artPage < artTotalPages,
+                                    onClick = {
+                                        artPage += 1
+                                        refreshArticlesPage(artPage)
+                                    },
+                                ) { Text("Next") }
                             }
                         }
                     }
                 }
 
-                CmsTab.EDITOR -> {
+                CmsView.EDITOR -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -612,9 +889,14 @@ fun CmsStudioScreen(
                             )
                             lastSavedLabel?.let { lbl ->
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF16A34A))
+                                    Icon(
+                                        Icons.Default.CloudDone,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = Color(0xFF4ADE80),
+                                    )
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text(lbl, style = MaterialTheme.typography.labelSmall, color = Color(0xFF16A34A))
+                                    Text(lbl, style = MaterialTheme.typography.labelSmall, color = Color(0xFF4ADE80))
                                 }
                             }
                         }
@@ -634,7 +916,6 @@ fun CmsStudioScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
 
-                        // Media & Content image insertion
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 enabled = !uploadingMedia,
@@ -700,7 +981,6 @@ fun CmsStudioScreen(
                             }
                         }
 
-                        // Popular Tags
                         Text("Tags & Popular Tags", fontWeight = FontWeight.Bold)
                         if (popularTags.isNotEmpty()) {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -751,7 +1031,7 @@ fun CmsStudioScreen(
                         }
 
                         TextButton(onClick = { showSeoSection = !showSeoSection }) {
-                            Text(if (showSeoSection) "Hide SEO & Social Meta" else "Show SEO & Social Meta")
+                            Text(if (showSeoSection) "Hide SEO & Social Meta" else "Show SEO & Social Meta", color = BrandGold)
                         }
 
                         if (showSeoSection) {
@@ -818,161 +1098,12 @@ fun CmsStudioScreen(
                     }
                 }
 
-                CmsTab.ARTICLES -> {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = artSearch,
-                                onValueChange = {
-                                    artSearch = it
-                                    artPage = 1
-                                },
-                                placeholder = { Text("Search my articles...") },
-                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                                trailingIcon = {
-                                    IconButton(onClick = { refreshArticlesPage(1) }) {
-                                        Icon(Icons.Default.Refresh, contentDescription = "Apply Search")
-                                    }
-                                },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                listOf("all" to "All", "draft" to "Draft", "pending" to "Pending", "published" to "Published", "rejected" to "Rejected")
-                                    .forEach { (key, label) ->
-                                        FilterChip(
-                                            selected = artStatusFilter == key,
-                                            onClick = {
-                                                artStatusFilter = key
-                                                artPage = 1
-                                                refreshArticlesPage(1)
-                                            },
-                                            label = { Text(label) },
-                                        )
-                                    }
-                            }
-
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FilterChip(
-                                    selected = artSortBy == "modified",
-                                    onClick = {
-                                        artSortBy = "modified"
-                                        artSortOrder = "DESC"
-                                        refreshArticlesPage(1)
-                                    },
-                                    label = { Text("Sort: Date") },
-                                )
-                                FilterChip(
-                                    selected = artSortBy == "title",
-                                    onClick = {
-                                        artSortBy = "title"
-                                        artSortOrder = "ASC"
-                                        refreshArticlesPage(1)
-                                    },
-                                    label = { Text("Sort: Title") },
-                                )
-                                FilterChip(
-                                    selected = artCategoryFilter != null,
-                                    onClick = {
-                                        artCategoryFilter = if (artCategoryFilter == null) {
-                                            uiState.categories.firstOrNull()?.id
-                                        } else {
-                                            val idx = uiState.categories.indexOfFirst { it.id == artCategoryFilter }
-                                            uiState.categories.getOrNull(idx + 1)?.id
-                                        }
-                                        artPage = 1
-                                        refreshArticlesPage(1)
-                                    },
-                                    label = {
-                                        val catName = uiState.categories.find { it.id == artCategoryFilter }?.name
-                                        Text(if (catName != null) "Category: $catName" else "Category: All")
-                                    },
-                                )
-                            }
-                        }
-
-                        LazyColumn(
-                            contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (articles.isEmpty()) {
-                                item {
-                                    Text("No matching articles found.", style = MaterialTheme.typography.bodyMedium)
-                                }
-                            } else {
-                                items(articles, key = { it.localId }) { art ->
-                                    Card(modifier = Modifier.fillMaxWidth()) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Text(
-                                                    art.title.ifBlank { "Untitled" },
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                StatusPill(art.status)
-                                            }
-                                            art.rejectionReason?.let { reason ->
-                                                Text("Revision Note: $reason", color = Color(0xFFB91C1C), style = MaterialTheme.typography.bodySmall)
-                                            }
-                                            Text(
-                                                "Updated ${art.updatedAt.substringBefore("T")} · Comments: ${art.editorialComments.size} · Events: ${art.submissionHistory.size}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                OutlinedButton(onClick = {
-                                                    editingArticle = art
-                                                    currentTab = CmsTab.EDITOR
-                                                }) {
-                                                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Edit")
-                                                }
-                                                OutlinedButton(onClick = { previewArticle = art }) {
-                                                    Icon(Icons.Default.Preview, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Preview & History")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                        ) {
-                            TextButton(
-                                enabled = artPage > 1,
-                                onClick = {
-                                    artPage -= 1
-                                    refreshArticlesPage(artPage)
-                                },
-                            ) { Text("Previous") }
-                            Text("Page $artPage / $artTotalPages", style = MaterialTheme.typography.labelMedium)
-                            TextButton(
-                                enabled = artPage < artTotalPages,
-                                onClick = {
-                                    artPage += 1
-                                    refreshArticlesPage(artPage)
-                                },
-                            ) { Text("Next") }
-                        }
-                    }
-                }
-
-                CmsTab.MEDIA -> {
+                CmsView.MEDIA -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text("Media Library (${mediaItems.size})", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -992,7 +1123,12 @@ fun CmsStudioScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(mediaItems, key = { "${it.id}_${it.url}" }) { item ->
-                                Card(modifier = Modifier.fillMaxWidth()) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
                                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         AsyncImage(
                                             model = item.url,
@@ -1010,14 +1146,14 @@ fun CmsStudioScreen(
                                                     featuredMediaId = item.id,
                                                     featuredImageUrl = item.url,
                                                 )
-                                                currentTab = CmsTab.EDITOR
+                                                currentView = CmsView.EDITOR
                                                 bannerMsg = "Featured image attached to active draft."
                                             }) { Text("Use as Featured") }
                                             OutlinedButton(onClick = {
                                                 editingArticle = editingArticle.copy(
                                                     contentHtml = editingArticle.contentHtml + "\n<figure><img src=\"${item.url}\" alt=\"${item.altText}\" /></figure>\n",
                                                 )
-                                                currentTab = CmsTab.EDITOR
+                                                currentView = CmsView.EDITOR
                                                 bannerMsg = "Image inserted into article body."
                                             }) { Text("Insert in Body") }
                                         }
@@ -1028,7 +1164,7 @@ fun CmsStudioScreen(
                     }
                 }
 
-                CmsTab.ALERTS -> {
+                CmsView.ALERTS -> {
                     LazyColumn(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1039,10 +1175,10 @@ fun CmsStudioScreen(
                             }
                         } else {
                             items(notifications, key = { it.id }) { alert ->
-                                Card(
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = if (alert.read) MaterialTheme.colorScheme.surface else BrandGold.copy(alpha = 0.12f),
-                                    ),
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (alert.read) MaterialTheme.colorScheme.surface else BrandGold.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
@@ -1082,7 +1218,7 @@ fun CmsStudioScreen(
                     }
                 }
 
-                CmsTab.REVIEW -> {
+                CmsView.REVIEW -> {
                     LazyColumn(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1093,7 +1229,12 @@ fun CmsStudioScreen(
                             }
                         } else {
                             items(pendingQueue, key = { it.localId }) { pending ->
-                                Card(modifier = Modifier.fillMaxWidth()) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Text(pending.title.ifBlank { "Untitled" }, fontWeight = FontWeight.Bold)
                                         Text(
@@ -1143,7 +1284,7 @@ fun CmsStudioScreen(
                     }
                 }
 
-                CmsTab.USERS -> {
+                CmsView.USERS -> {
                     CwmUsersTab(cmsRepo = cmsRepo, currentUserId = profile.id)
                 }
             }
@@ -1212,7 +1353,7 @@ fun CmsStudioScreen(
                 TextButton(onClick = {
                     editingArticle = target
                     previewArticle = null
-                    currentTab = CmsTab.EDITOR
+                    currentView = CmsView.EDITOR
                 }) { Text("Edit in Studio") }
             },
             dismissButton = {
@@ -1221,7 +1362,6 @@ fun CmsStudioScreen(
         )
     }
 
-    // Revision Conflict Resolution Dialog
     conflictState?.let { conflict ->
         AlertDialog(
             onDismissRequest = { conflictState = null },
@@ -1250,7 +1390,6 @@ fun CmsStudioScreen(
         )
     }
 
-    // Review Rejection Dialog
     reviewRejectTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { reviewRejectTarget = null },
@@ -1290,27 +1429,65 @@ fun CmsStudioScreen(
 
 @Composable
 private fun StatCard(title: String, value: String, modifier: Modifier = Modifier) {
-    Card(modifier = modifier) {
-        Column(modifier = Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold, color = BrandGold)
-            Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
+            Text(
+                text = value,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = BrandGold,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
         }
+    }
+}
+
+@Composable
+private fun SortTogglePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) BrandBurntOrange else MaterialTheme.colorScheme.surface,
+        border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) Color(0xFFFFEDD5) else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        )
     }
 }
 
 @Composable
 private fun StatusPill(status: CmsArticleStatus) {
     val bg = when (status) {
-        CmsArticleStatus.PUBLISHED -> Color(0xFFDCFCE7)
-        CmsArticleStatus.PENDING -> Color(0xFFFEF3C7)
-        CmsArticleStatus.REJECTED -> Color(0xFFFEE2E2)
-        else -> Color(0xFFE2E8F0)
+        CmsArticleStatus.PUBLISHED -> Color(0xFF14532D)
+        CmsArticleStatus.PENDING -> BrandBurntOrange
+        CmsArticleStatus.REJECTED -> Color(0xFF7F1D1D)
+        else -> Color(0xFF1E293B)
     }
-    Surface(color = bg, shape = RoundedCornerShape(10.dp)) {
+    Surface(color = bg, shape = RoundedCornerShape(8.dp)) {
         Text(
             text = status.label,
             style = MaterialTheme.typography.labelSmall,
-            color = BrandSlate,
+            color = Color.White,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )

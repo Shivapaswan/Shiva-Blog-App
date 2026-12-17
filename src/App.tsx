@@ -210,7 +210,10 @@ export default function App() {
   }, []);
 
   const syncBookmarksWithCloud = useCallback(async (uid: string) => {
-    if (!navigator.onLine || !auth.currentUser) return;
+    const activeUser = auth.currentUser;
+    if (!navigator.onLine || !activeUser || activeUser.isAnonymous || activeUser.uid !== uid) {
+      return;
+    }
     setSyncingCloud(true);
     try {
       const queue = getPendingSyncQueue();
@@ -411,8 +414,9 @@ export default function App() {
 
   // Automatic sync when connection returns
   useEffect(() => {
-    if (!isOffline && authReady && userProfile && auth.currentUser) {
-      syncBookmarksWithCloud(userProfile.uid);
+    const activeUser = auth.currentUser;
+    if (!isOffline && authReady && userProfile && activeUser && !activeUser.isAnonymous) {
+      syncBookmarksWithCloud(activeUser.uid);
     }
   }, [isOffline, authReady, userProfile, syncBookmarksWithCloud]);
 
@@ -557,12 +561,14 @@ export default function App() {
 
   async function handleToggleBookmark(article: BlogArticle) {
     const exists = bookmarkedIds.has(article.id);
+    const activeFirebaseUid =
+      auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
     if (exists) {
       await removeBookmarkLocally(article.id);
       setBookmarks((prev) => prev.filter((b) => b.id !== article.id));
-      if (userProfile && auth.currentUser) {
+      if (userProfile && activeFirebaseUid) {
         if (navigator.onLine) {
-          await removeCloudBookmark(userProfile.uid, article.id);
+          await removeCloudBookmark(activeFirebaseUid, article.id);
         } else {
           enqueuePendingSync({ action: 'remove', postId: article.id });
           setPendingSyncCount(getPendingSyncQueue().length);
@@ -572,9 +578,9 @@ export default function App() {
       recordArticleInterest(article, 3);
       const savedRecord = await saveBookmarkLocally(article);
       setBookmarks((prev) => [savedRecord, ...prev.filter((b) => b.id !== article.id)]);
-      if (userProfile && auth.currentUser) {
+      if (userProfile && activeFirebaseUid) {
         if (navigator.onLine) {
-          await saveCloudBookmark(userProfile.uid, article);
+          await saveCloudBookmark(activeFirebaseUid, article);
         } else {
           enqueuePendingSync({ action: 'save', postId: article.id, article });
           setPendingSyncCount(getPendingSyncQueue().length);
@@ -586,17 +592,19 @@ export default function App() {
   async function handleChangeTheme(mode: ThemeMode) {
     setTheme(mode);
     persistTheme(mode);
-    if (userProfile && auth.currentUser && navigator.onLine) {
-      await updateCloudPreferences(userProfile.uid, { themePreference: mode });
+    const activeUser = auth.currentUser;
+    if (userProfile && activeUser && !activeUser.isAnonymous && navigator.onLine) {
+      await updateCloudPreferences(activeUser.uid, { themePreference: mode });
     }
   }
 
   async function handleUpdateNotifPrefs(nextPrefs: NotificationPreferences) {
     setNotifPrefs(nextPrefs);
     persistNotificationPrefs(nextPrefs);
+    const activeUser = auth.currentUser;
     if (userProfile && navigator.onLine) {
-      if (auth.currentUser) {
-        await updateCloudPreferences(userProfile.uid, nextPrefs);
+      if (activeUser && !activeUser.isAnonymous) {
+        await updateCloudPreferences(activeUser.uid, nextPrefs);
       }
       authorizedServerFetch('/api/notifications/preferences', {
         method: 'PUT',
@@ -1347,7 +1355,9 @@ export default function App() {
             onUpdateProfile={handleUpdateProfile}
             onUploadAvatar={handleUploadAvatar}
             onProfilePatch={(partial) => {
-              setUserProfile((prev) => (prev ? { ...prev, ...partial } : prev));
+              setUserProfile((prev) =>
+                prev ? { ...prev, ...partial, uid: auth.currentUser?.uid || prev.uid } : prev
+              );
             }}
             onOpenCms={() => {
               returnAfterAuthRef.current = null;
@@ -1721,7 +1731,10 @@ export default function App() {
             onOpenArticle={(a) => (a.vacancy ? setViewingJob(a) : setReadingArticle(a))}
             onRemoveBookmark={handleToggleBookmark}
             onSyncNow={() => {
-              if (userProfile) syncBookmarksWithCloud(userProfile.uid);
+              const activeUser = auth.currentUser;
+              if (userProfile && activeUser && !activeUser.isAnonymous) {
+                syncBookmarksWithCloud(activeUser.uid);
+              }
             }}
           />
         )}

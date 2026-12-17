@@ -63,6 +63,9 @@ interface ShivaBlogDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCachedArticles(items: List<CachedArticleEntity>)
 
+    @Query("DELETE FROM cached_articles")
+    suspend fun clearCachedArticles()
+
     @Query("SELECT * FROM bookmarks ORDER BY savedAtEpochMs DESC")
     fun observeBookmarks(): Flow<List<BookmarkEntity>>
 

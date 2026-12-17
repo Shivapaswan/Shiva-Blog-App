@@ -8,6 +8,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -65,6 +66,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -124,9 +126,14 @@ fun AuthAccountScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(if (profile != null) "Manage Account" else "Login & Register") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                ),
+                title = { Text(if (profile != null) "Manage Account" else "Login & Register", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -144,19 +151,25 @@ fun AuthAccountScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             uiState.authError?.let { err ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2))) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
+                    border = BorderStroke(1.dp, Color(0xFF991B1B)),
+                ) {
                     Text(
                         text = err,
-                        color = Color(0xFF991B1B),
+                        color = Color(0xFFFECACA),
                         modifier = Modifier.padding(12.dp),
                     )
                 }
             }
             uiState.authInfo?.let { info ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFDCFCE7))) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF052E16)),
+                    border = BorderStroke(1.dp, Color(0xFF166534)),
+                ) {
                     Text(
                         text = info,
-                        color = Color(0xFF166534),
+                        color = Color(0xFFBBF7D0),
                         modifier = Modifier.padding(12.dp),
                     )
                 }
@@ -656,14 +669,17 @@ fun AuthAccountScreen(
                 val challenge = uiState.twoFactorChallenge
                 var code by remember { mutableStateOf("") }
 
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    border = BorderStroke(1.dp, BrandGold.copy(alpha = 0.45f)),
+                ) {
                     Text(
                         text = if (challenge.method == "email") {
                             "Two-Factor Verification required for ${challenge.emailMasked ?: challenge.email}. Enter the 6-digit code sent to your email."
                         } else {
                             "Two-Factor Verification required for ${challenge.email}. Enter the 6-digit code from your authenticator app."
                         },
-                        color = BrandSlate,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(14.dp),
                     )
                 }

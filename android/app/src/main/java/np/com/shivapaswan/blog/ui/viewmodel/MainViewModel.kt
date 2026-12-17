@@ -27,18 +27,24 @@ import np.com.shivapaswan.blog.cms.network.CmsRepository
 import np.com.shivapaswan.blog.data.model.ArticleComment
 import np.com.shivapaswan.blog.data.model.BlogArticle
 import np.com.shivapaswan.blog.data.model.BlogCategory
+import np.com.shivapaswan.blog.data.model.NotificationPreferences
 import np.com.shivapaswan.blog.data.network.BlogRepository
 import java.io.ByteArrayOutputStream
 
 data class ReaderUiState(
     val articles: List<BlogArticle> = emptyList(),
+    val cachedArticles: List<BlogArticle> = emptyList(),
     val categories: List<BlogCategory> = defaultCategories(),
     val selectedCategoryId: Int? = null,
     val searchQuery: String = "",
     val isLoadingFeed: Boolean = true,
     val isOffline: Boolean = false,
     val bookmarks: List<BlogArticle> = emptyList(),
-    val themeMode: String = "system",
+    val syncBusy: Boolean = false,
+    val themeMode: String = "dark",
+    val readerFontScale: Float = 1.0f,
+    val autoRefreshEnabled: Boolean = true,
+    val notifPrefs: NotificationPreferences = NotificationPreferences(),
     val profile: CmsUserProfile? = null,
     val devices: List<DeviceSessionInfo> = emptyList(),
     val loginHistory: List<LoginHistoryEntry> = emptyList(),
@@ -52,8 +58,8 @@ data class ReaderUiState(
 
 private fun defaultCategories(): List<BlogCategory> = listOf(
     BlogCategory(8, "Lok Sewa", "lok-sewa"),
-    BlogCategory(4, "Bank Jobs", "bank-jobs"),
-    BlogCategory(12, "Nepal Govt Jobs", "nepal-govt-jobs"),
+    BlogCategory(4, "Banking Jobs", "bank-jobs"),
+    BlogCategory(12, "Nepal Government Jobs", "nepal-govt-jobs"),
     BlogCategory(505, "NEB", "neb"),
     BlogCategory(564, "SEE", "see"),
     BlogCategory(513, "Education News", "education-news"),
@@ -70,7 +76,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val cmsRepo = CmsRepository(secureStorage)
 
     private val _uiState = MutableStateFlow(
-        ReaderUiState(themeMode = secureStorage.readThemeMode()),
+        ReaderUiState(
+            themeMode = secureStorage.readThemeMode(),
+            readerFontScale = secureStorage.readReaderFontScale(),
+            autoRefreshEnabled = secureStorage.readAutoRefreshEnabled(),
+            notifPrefs = secureStorage.readNotificationPreferences(),
+        ),
     )
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
 
@@ -89,6 +100,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadInitialData() {
+        viewModelScope.launch {
+            val cached = runCatching { dao.getCachedArticles().map(BlogArticle::fromCachedEntity) }
+                .getOrDefault(emptyList())
+            if (cached.isNotEmpty()) {
+                _uiState.update { it.copy(cachedArticles = cached) }
+            }
+        }
         refreshFeed()
         viewModelScope.launch {
             runCatching { blogRepo.fetchCategories() }.onSuccess { cats ->
@@ -139,17 +157,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val q = _uiState.value.searchQuery.takeIf { it.isNotBlank() }
             _uiState.update { it.copy(isLoadingFeed = true) }
             try {
-                val posts = blogRepo.fetchPosts(page = 1, perPage = 20, categoryId = catId, search = q)
+                val posts = blogRepo.fetchPosts(page = 1, perPage = 30, categoryId = catId, search = q)
                 dao.upsertCachedArticles(posts.map { it.toCachedEntity() })
+                val allCached = dao.getCachedArticles().map(BlogArticle::fromCachedEntity)
                 _uiState.update {
-                    it.copy(articles = posts, isLoadingFeed = false, isOffline = false)
+                    it.copy(
+                        articles = posts,
+                        cachedArticles = allCached,
+                        isLoadingFeed = false,
+                        isOffline = false,
+                    )
                 }
             } catch (_: Exception) {
                 val cached = dao.getCachedArticles().map(BlogArticle::fromCachedEntity)
                 _uiState.update {
-                    it.copy(articles = cached, isLoadingFeed = false, isOffline = true)
+                    it.copy(
+                        articles = cached,
+                        cachedArticles = cached,
+                        isLoadingFeed = false,
+                        isOffline = true,
+                    )
                 }
             }
+        }
+    }
+
+    fun syncBookmarksNow() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(syncBusy = true) }
+            runCatching {
+                val posts = blogRepo.fetchPosts(page = 1, perPage = 30)
+                dao.upsertCachedArticles(posts.map { it.toCachedEntity() })
+                val allCached = dao.getCachedArticles().map(BlogArticle::fromCachedEntity)
+                _uiState.value.bookmarks.forEach { bm ->
+                    runCatching { firebase.syncBookmark(bm, save = true) }
+                }
+                _uiState.update { it.copy(cachedArticles = allCached, isOffline = false) }
+            }
+            _uiState.update { it.copy(syncBusy = false) }
+        }
+    }
+
+    fun clearOfflineCache() {
+        viewModelScope.launch {
+            dao.clearCachedArticles()
+            _uiState.update { it.copy(cachedArticles = emptyList()) }
         }
     }
 
@@ -175,6 +227,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { firebase.updateThemePreference(mode) }
         }
+    }
+
+    fun setReaderFontScale(scale: Float) {
+        val clamped = scale.coerceIn(0.85f, 1.35f)
+        secureStorage.saveReaderFontScale(clamped)
+        _uiState.update { it.copy(readerFontScale = clamped) }
+    }
+
+    fun setAutoRefreshEnabled(enabled: Boolean) {
+        secureStorage.saveAutoRefreshEnabled(enabled)
+        _uiState.update { it.copy(autoRefreshEnabled = enabled) }
+    }
+
+    fun updateNotifPrefs(prefs: NotificationPreferences) {
+        secureStorage.saveNotificationPreferences(prefs)
+        _uiState.update { it.copy(notifPrefs = prefs) }
     }
 
     fun clearAuthMessages() {

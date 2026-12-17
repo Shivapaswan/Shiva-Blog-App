@@ -393,6 +393,10 @@ export async function updateCloudPreferences(
     notifyExamRoutines?: boolean;
   }
 ): Promise<void> {
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.isAnonymous || activeUser.uid !== uid || !/^[a-zA-Z0-9_-]+$/.test(uid)) {
+    return;
+  }
   const userPath = `users/${uid}`;
   const ref = doc(db, 'users', uid);
   try {
@@ -439,6 +443,10 @@ export async function fetchCloudBookmarks(uid: string): Promise<
     featuredImage: string;
   }>
 > {
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.isAnonymous || activeUser.uid !== uid || !/^[a-zA-Z0-9_-]+$/.test(uid)) {
+    return [];
+  }
   const path = `users/${uid}/bookmarks`;
   try {
     const q = query(
@@ -466,6 +474,10 @@ export async function fetchCloudBookmarks(uid: string): Promise<
 }
 
 export async function saveCloudBookmark(uid: string, article: BlogArticle): Promise<void> {
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.isAnonymous || activeUser.uid !== uid || !/^[a-zA-Z0-9_-]+$/.test(uid)) {
+    return;
+  }
   const bookmarkId = String(article.id);
   const path = `users/${uid}/bookmarks/${bookmarkId}`;
   try {
@@ -496,6 +508,10 @@ export async function saveCloudBookmark(uid: string, article: BlogArticle): Prom
 }
 
 export async function removeCloudBookmark(uid: string, postId: number): Promise<void> {
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.isAnonymous || activeUser.uid !== uid || !/^[a-zA-Z0-9_-]+$/.test(uid)) {
+    return;
+  }
   const bookmarkId = String(postId);
   const path = `users/${uid}/bookmarks/${bookmarkId}`;
   try {

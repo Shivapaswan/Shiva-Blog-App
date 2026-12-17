@@ -5750,8 +5750,24 @@ async function startServer() {
     res.json({ logs: serverAuditTrail });
   });
 
-  // Flutter Source & Documentation Deliverables endpoint
-  app.get('/api/deliverables', (_req, res) => {
+  // Flutter Source & Documentation Deliverables endpoint (Administrator Only)
+  app.get('/api/deliverables', verifyBearerToken, async (req: AuthenticatedRequest, res) => {
+    const resolved = await resolveWpSessionForAuthRequest(req);
+    const wpSession = resolved.session;
+    const isAdmin = Boolean(
+      wpSession &&
+      wpSession.cwmUserStatus !== 'suspended' &&
+      (wpSession.wpRole === 'administrator' || wpSession.capabilities?.canManageOptions)
+    );
+    if (!isAdmin) {
+      res.status(403).json({
+        error:
+          resolved.error ||
+          'Administrator permission required to access mobile source, connector plugin, and security documentation.',
+      });
+      return;
+    }
+
     const flutterRoot = path.resolve(__dirname, 'flutter_app');
     const files: Array<{ path: string; content: string; category: string }> = [];
     collectDeliverables(flutterRoot, flutterRoot, files);

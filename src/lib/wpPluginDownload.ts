@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { authorizedServerFetch } from './firebase';
 
 interface DeliverableItem {
   path: string;
@@ -6,8 +7,11 @@ interface DeliverableItem {
 }
 
 export async function downloadWordPressPluginZip(): Promise<void> {
-  const res = await fetch('/api/deliverables');
-  if (!res.ok) throw new Error('Unable to fetch CMS connector plugin files.');
+  const res = await authorizedServerFetch('/api/deliverables');
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || 'Administrator access is required to fetch CMS connector plugin files.');
+  }
   const data = (await res.json()) as { files?: DeliverableItem[] };
   const pluginFiles = (data.files || []).filter((f) =>
     f.path.startsWith('wordpress_plugin/shiva-blog-cms-connector/')
@@ -26,8 +30,11 @@ export async function downloadWordPressPluginZip(): Promise<void> {
 }
 
 export async function downloadWordPressPluginPhp(): Promise<void> {
-  const res = await fetch('/api/deliverables');
-  if (!res.ok) throw new Error('Unable to fetch shiva-blog-cms-connector.php');
+  const res = await authorizedServerFetch('/api/deliverables');
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || 'Administrator access is required to fetch shiva-blog-cms-connector.php');
+  }
   const data = (await res.json()) as { files?: DeliverableItem[] };
   const phpFile = (data.files || []).find((f) =>
     f.path.endsWith('shiva-blog-cms-connector.php')

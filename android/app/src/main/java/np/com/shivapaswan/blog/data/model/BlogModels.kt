@@ -5,6 +5,46 @@ import np.com.shivapaswan.blog.data.local.CachedArticleEntity
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class NotificationPreferences(
+    val allPushEnabled: Boolean = true,
+    val newArticles: Boolean = true,
+    val lokSewaAlerts: Boolean = true,
+    val bankingAlerts: Boolean = true,
+    val seeNebResults: Boolean = true,
+    val examRoutineNotices: Boolean = true,
+    val editorialUpdates: Boolean = true,
+) {
+    fun toJsonString(): String = JSONObject().apply {
+        put("allPushEnabled", allPushEnabled)
+        put("newArticles", newArticles)
+        put("lokSewaAlerts", lokSewaAlerts)
+        put("bankingAlerts", bankingAlerts)
+        put("seeNebResults", seeNebResults)
+        put("examRoutineNotices", examRoutineNotices)
+        put("editorialUpdates", editorialUpdates)
+    }.toString()
+
+    companion object {
+        fun fromJsonString(raw: String?): NotificationPreferences {
+            if (raw.isNullOrBlank()) return NotificationPreferences()
+            return try {
+                val obj = JSONObject(raw)
+                NotificationPreferences(
+                    allPushEnabled = obj.optBoolean("allPushEnabled", true),
+                    newArticles = obj.optBoolean("newArticles", true),
+                    lokSewaAlerts = obj.optBoolean("lokSewaAlerts", true),
+                    bankingAlerts = obj.optBoolean("bankingAlerts", true),
+                    seeNebResults = obj.optBoolean("seeNebResults", true),
+                    examRoutineNotices = obj.optBoolean("examRoutineNotices", true),
+                    editorialUpdates = obj.optBoolean("editorialUpdates", true),
+                )
+            } catch (_: Exception) {
+                NotificationPreferences()
+            }
+        }
+    }
+}
+
 data class BlogCategory(
     val id: Int,
     val name: String,
@@ -65,6 +105,24 @@ data class BlogArticle(
     val categories: List<BlogCategory>,
     val tags: List<String> = emptyList(),
 ) {
+    val readingTimeMinutes: Int
+        get() {
+            val words = stripHtml(contentHtml).split(Regex("\\s+")).count { it.isNotBlank() }
+            return (words / 180).coerceIn(1, 30)
+        }
+
+    fun formattedDate(): String {
+        val datePart = publishedDate.substringBefore("T").trim()
+        val parts = datePart.split("-")
+        if (parts.size != 3) return datePart
+        val year = parts[0]
+        val monthIdx = parts[1].toIntOrNull()?.minus(1) ?: return datePart
+        val day = parts[2].toIntOrNull() ?: return datePart
+        val months = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+        val monthName = months.getOrNull(monthIdx) ?: return datePart
+        return "$monthName $day, $year"
+    }
+
     fun extractVacancySpecs(): VacancySpecifications? {
         val isVacancyCat = categories.any { it.id in setOf(8, 4, 12, 9, 3) }
         val plain = stripHtml(contentHtml)

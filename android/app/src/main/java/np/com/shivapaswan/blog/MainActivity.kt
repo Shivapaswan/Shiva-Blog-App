@@ -10,19 +10,18 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.School
-import androidx.compose.material.icons.filled.Work
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -31,16 +30,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import np.com.shivapaswan.blog.cms.ui.CmsStudioScreen
 import np.com.shivapaswan.blog.data.model.BlogArticle
+import np.com.shivapaswan.blog.ui.screens.AppSettingsScreen
 import np.com.shivapaswan.blog.ui.screens.ArticleDetailScreen
 import np.com.shivapaswan.blog.ui.screens.AuthAccountScreen
+import np.com.shivapaswan.blog.ui.screens.CategoriesPortalsScreen
 import np.com.shivapaswan.blog.ui.screens.HomeFeedScreen
 import np.com.shivapaswan.blog.ui.screens.JobsVacanciesScreen
+import np.com.shivapaswan.blog.ui.screens.NotificationsAlertsScreen
 import np.com.shivapaswan.blog.ui.screens.ProfileTabScreen
 import np.com.shivapaswan.blog.ui.screens.ResultsLookupScreen
-import np.com.shivapaswan.blog.ui.screens.SavedBookmarksScreen
+import np.com.shivapaswan.blog.ui.screens.SavedOfflineScreen
+import np.com.shivapaswan.blog.ui.screens.SearchScreen
+import np.com.shivapaswan.blog.ui.theme.BrandBurntOrange
+import np.com.shivapaswan.blog.ui.theme.BrandDarkNavBar
 import np.com.shivapaswan.blog.ui.theme.BrandGold
 import np.com.shivapaswan.blog.ui.theme.ShivaBlogTheme
 import np.com.shivapaswan.blog.ui.viewmodel.MainViewModel
@@ -50,6 +56,10 @@ private sealed interface AppRoute {
     data class ArticleDetail(val article: BlogArticle) : AppRoute
     data object AuthAccount : AppRoute
     data object CmsStudio : AppRoute
+    data object Notifications : AppRoute
+    data object AppSettings : AppRoute
+    data class ResultsPortal(val initialBoard: String = "SEE") : AppRoute
+    data object JobsList : AppRoute
 }
 
 class MainActivity : ComponentActivity() {
@@ -84,7 +94,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ShivaBlogAppRoot(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsState()
@@ -116,6 +125,7 @@ private fun ShivaBlogAppRoot(viewModel: MainViewModel) {
                     article = art,
                     isBookmarked = uiState.bookmarks.any { it.id == art.id },
                     profile = uiState.profile,
+                    readerFontScale = uiState.readerFontScale,
                     viewModel = viewModel,
                     onToggleBookmark = { viewModel.toggleBookmark(art) },
                     onOpenAuthToComment = { pushRoute(AppRoute.AuthAccount) },
@@ -129,7 +139,6 @@ private fun ShivaBlogAppRoot(viewModel: MainViewModel) {
                     uiState = uiState,
                     viewModel = viewModel,
                     onAuthCompleted = {
-                        // Return user directly to whichever page they came from (ArticleDetail, CMS, Profile, etc.)
                         popRoute()
                     },
                     onBack = { popRoute() },
@@ -145,36 +154,61 @@ private fun ShivaBlogAppRoot(viewModel: MainViewModel) {
                 )
             }
 
-            AppRoute.Tabs -> {
-                val tabTitles = listOf(
-                    "Shiva Blog",
-                    "Jobs & Vacancies",
-                    "SEE & NEB Results",
-                    "Saved Articles",
-                    "Account & Studio",
+            AppRoute.Notifications -> {
+                NotificationsAlertsScreen(
+                    prefs = uiState.notifPrefs,
+                    recentArticles = uiState.articles,
+                    onUpdatePrefs = { viewModel.updateNotifPrefs(it) },
+                    onOpenArticle = { pushRoute(AppRoute.ArticleDetail(it)) },
+                    onBack = { popRoute() },
                 )
+            }
+
+            AppRoute.AppSettings -> {
+                AppSettingsScreen(
+                    themeMode = uiState.themeMode,
+                    readerFontScale = uiState.readerFontScale,
+                    autoRefreshEnabled = uiState.autoRefreshEnabled,
+                    cachedCount = uiState.cachedArticles.size,
+                    onThemeChange = { viewModel.setThemeMode(it) },
+                    onFontScaleChange = { viewModel.setReaderFontScale(it) },
+                    onAutoRefreshChange = { viewModel.setAutoRefreshEnabled(it) },
+                    onClearCache = { viewModel.clearOfflineCache() },
+                    onBack = { popRoute() },
+                )
+            }
+
+            is AppRoute.ResultsPortal -> {
+                ResultsLookupScreen(
+                    initialBoard = currentRoute.initialBoard,
+                    onBack = { popRoute() },
+                )
+            }
+
+            AppRoute.JobsList -> {
+                JobsVacanciesScreen(
+                    articles = uiState.articles,
+                    bookmarks = uiState.bookmarks,
+                    onToggleBookmark = { viewModel.toggleBookmark(it) },
+                    onOpenArticle = { pushRoute(AppRoute.ArticleDetail(it)) },
+                    onBack = { popRoute() },
+                )
+            }
+
+            AppRoute.Tabs -> {
+                val navBarColor = if (uiState.themeMode == "light") MaterialTheme.colorScheme.surface else BrandDarkNavBar
                 Scaffold(
-                    topBar = {
-                        TopAppBar(
-                            title = { Text(tabTitles[selectedTab], fontWeight = FontWeight.Bold) },
-                            actions = {
-                                IconButton(onClick = { pushRoute(AppRoute.AuthAccount) }) {
-                                    Icon(
-                                        Icons.Default.Person,
-                                        contentDescription = "Account",
-                                        tint = if (uiState.profile != null) BrandGold else androidx.compose.material3.LocalContentColor.current,
-                                    )
-                                }
-                            },
-                        )
-                    },
+                    containerColor = MaterialTheme.colorScheme.background,
                     bottomBar = {
-                        NavigationBar {
+                        NavigationBar(
+                            containerColor = navBarColor,
+                            tonalElevation = 0.dp,
+                        ) {
                             val items = listOf(
                                 "Home" to Icons.Default.Home,
-                                "Jobs" to Icons.Default.Work,
-                                "Results" to Icons.Default.School,
-                                "Saved" to Icons.Default.Bookmark,
+                                "Categories" to Icons.Default.GridView,
+                                "Search" to Icons.Default.Search,
+                                "Bookmarks" to Icons.Default.Bookmarks,
                                 "Profile" to Icons.Default.Person,
                             )
                             items.forEachIndexed { idx, (label, icon) ->
@@ -182,7 +216,14 @@ private fun ShivaBlogAppRoot(viewModel: MainViewModel) {
                                     selected = selectedTab == idx,
                                     onClick = { selectedTab = idx },
                                     icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label) },
+                                    label = { Text(label, maxLines = 1) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = BrandGold,
+                                        selectedTextColor = BrandGold,
+                                        indicatorColor = BrandBurntOrange,
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    ),
                                 )
                             }
                         }
@@ -194,38 +235,51 @@ private fun ShivaBlogAppRoot(viewModel: MainViewModel) {
                                 articles = uiState.articles,
                                 categories = uiState.categories,
                                 selectedCategoryId = uiState.selectedCategoryId,
-                                searchQuery = uiState.searchQuery,
                                 isLoading = uiState.isLoadingFeed,
                                 isOffline = uiState.isOffline,
                                 bookmarks = uiState.bookmarks,
                                 onSelectCategory = { viewModel.selectCategory(it) },
-                                onSearchChange = { viewModel.updateSearch(it) },
                                 onRefresh = { viewModel.refreshFeed() },
                                 onToggleBookmark = { viewModel.toggleBookmark(it) },
                                 onOpenArticle = { pushRoute(AppRoute.ArticleDetail(it)) },
+                                onOpenNotifications = { pushRoute(AppRoute.Notifications) },
+                                onOpenResults = { board -> pushRoute(AppRoute.ResultsPortal(board)) },
+                                onOpenJobs = { pushRoute(AppRoute.JobsList) },
                             )
 
-                            1 -> JobsVacanciesScreen(
+                            1 -> CategoriesPortalsScreen(
+                                categories = uiState.categories,
+                                onSelectCategory = { catId ->
+                                    viewModel.selectCategory(catId)
+                                    selectedTab = 0
+                                },
+                            )
+
+                            2 -> SearchScreen(
+                                searchQuery = uiState.searchQuery,
                                 articles = uiState.articles,
                                 bookmarks = uiState.bookmarks,
+                                isLoading = uiState.isLoadingFeed,
+                                onSearchChange = { viewModel.updateSearch(it) },
                                 onToggleBookmark = { viewModel.toggleBookmark(it) },
                                 onOpenArticle = { pushRoute(AppRoute.ArticleDetail(it)) },
                             )
 
-                            2 -> ResultsLookupScreen()
-
-                            3 -> SavedBookmarksScreen(
+                            3 -> SavedOfflineScreen(
                                 bookmarks = uiState.bookmarks,
-                                onRemoveBookmark = { viewModel.toggleBookmark(it) },
+                                cachedArticles = uiState.cachedArticles,
+                                syncBusy = uiState.syncBusy,
+                                onSyncNow = { viewModel.syncBookmarksNow() },
+                                onToggleBookmark = { viewModel.toggleBookmark(it) },
                                 onOpenArticle = { pushRoute(AppRoute.ArticleDetail(it)) },
                             )
 
                             else -> ProfileTabScreen(
                                 profile = uiState.profile,
-                                themeMode = uiState.themeMode,
-                                onThemeChange = { viewModel.setThemeMode(it) },
                                 onOpenAuth = { pushRoute(AppRoute.AuthAccount) },
                                 onOpenCmsStudio = { pushRoute(AppRoute.CmsStudio) },
+                                onOpenNotifications = { pushRoute(AppRoute.Notifications) },
+                                onOpenSettings = { pushRoute(AppRoute.AppSettings) },
                             )
                         }
                     }

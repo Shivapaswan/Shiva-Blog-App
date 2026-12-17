@@ -464,8 +464,9 @@ export async function updateCmsUserRole(
   }
 }
 
-export async function fetchCmsArticles(role: CmsRole, uid: string): Promise<CmsArticle[]> {
-  if (!auth.currentUser) return [];
+export async function fetchCmsArticles(role: CmsRole, _uid: string): Promise<CmsArticle[]> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || fbUser.isAnonymous) return [];
   const path = 'cms_articles';
   try {
     const q =
@@ -473,7 +474,7 @@ export async function fetchCmsArticles(role: CmsRole, uid: string): Promise<CmsA
         ? query(collection(db, 'cms_articles'), orderBy('updatedAt', 'desc'), limit(100))
         : query(
             collection(db, 'cms_articles'),
-            where('ownerId', '==', uid),
+            where('ownerId', '==', fbUser.uid),
             limit(100)
           );
     const snap = await getDocs(q);
@@ -955,14 +956,15 @@ export function deriveSubmissionHistory(article: CmsArticle): SubmissionHistoryE
   return events.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 }
 
-export async function fetchCmsMedia(role: CmsRole, uid: string): Promise<CmsMediaItem[]> {
-  if (!auth.currentUser) return [];
+export async function fetchCmsMedia(role: CmsRole, _uid: string): Promise<CmsMediaItem[]> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || fbUser.isAnonymous) return [];
   const path = 'cms_media';
   try {
     const q =
       isReviewerRole(role)
         ? query(collection(db, 'cms_media'), orderBy('createdAt', 'desc'), limit(100))
-        : query(collection(db, 'cms_media'), where('ownerId', '==', uid), limit(100));
+        : query(collection(db, 'cms_media'), where('ownerId', '==', fbUser.uid), limit(100));
     const snap = await getDocs(q);
     const rows = snap.docs.map((d) => {
       const data = d.data();
@@ -1128,13 +1130,14 @@ export async function createCmsNotification(input: {
   }
 }
 
-export async function fetchCmsNotifications(role: CmsRole, uid: string): Promise<CmsNotification[]> {
-  if (!auth.currentUser) return [];
+export async function fetchCmsNotifications(role: CmsRole, _uid: string): Promise<CmsNotification[]> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || fbUser.isAnonymous) return [];
   const path = 'cms_notifications';
   try {
     const map = new Map<string, CmsNotification>();
     const authorSnap = await getDocs(
-      query(collection(db, 'cms_notifications'), where('recipientUid', '==', uid), limit(40))
+      query(collection(db, 'cms_notifications'), where('recipientUid', '==', fbUser.uid), limit(40))
     );
     for (const d of authorSnap.docs) {
       const data = d.data();

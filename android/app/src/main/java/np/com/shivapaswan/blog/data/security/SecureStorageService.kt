@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import np.com.shivapaswan.blog.data.model.NotificationPreferences
 import org.json.JSONObject
 
 data class StoredCmsSession(
@@ -51,6 +52,9 @@ class SecureStorageService(context: Context) {
         private const val KEY_LAST_AUTH_EPOCH = "last_auth_epoch"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_INTEREST_SCORES = "interest_scores_json"
+        private const val KEY_NOTIF_PREFS = "notif_prefs_json"
+        private const val KEY_READER_FONT_SCALE = "reader_font_scale"
+        private const val KEY_AUTO_REFRESH = "auto_refresh_enabled"
     }
 
     fun saveSession(
@@ -124,7 +128,26 @@ class SecureStorageService(context: Context) {
         prefs.edit().putString(KEY_THEME_MODE, mode).apply()
     }
 
-    fun readThemeMode(): String = prefs.getString(KEY_THEME_MODE, "system") ?: "system"
+    fun readThemeMode(): String = prefs.getString(KEY_THEME_MODE, "dark") ?: "dark"
+
+    fun saveNotificationPreferences(value: NotificationPreferences) {
+        prefs.edit().putString(KEY_NOTIF_PREFS, value.toJsonString()).apply()
+    }
+
+    fun readNotificationPreferences(): NotificationPreferences =
+        NotificationPreferences.fromJsonString(prefs.getString(KEY_NOTIF_PREFS, null))
+
+    fun saveReaderFontScale(scale: Float) {
+        prefs.edit().putFloat(KEY_READER_FONT_SCALE, scale.coerceIn(0.85f, 1.35f)).apply()
+    }
+
+    fun readReaderFontScale(): Float = prefs.getFloat(KEY_READER_FONT_SCALE, 1.0f)
+
+    fun saveAutoRefreshEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_REFRESH, enabled).apply()
+    }
+
+    fun readAutoRefreshEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_REFRESH, true)
 
     fun recordCategoryInterest(categoryIds: List<Int>, weight: Int = 1) {
         if (categoryIds.isEmpty()) return
